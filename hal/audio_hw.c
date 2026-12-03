@@ -5777,6 +5777,120 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
     return ret;
 }
 
+/*
+ * OpenUI speaker guard (h4-3b).
+ *
+ * tucana plays through a TFA9874 that, for now, runs without the excursion
+ * and temperature protection of the ADSP and has no volume control. Until
+ * that protection exists (h4-3f) the HAL attenuates every PCM buffer it is
+ * given by a fixed amount, here, before it reaches the driver. It does not
+ * depend on the volume of Android, on the audio policy or on any effect:
+ * those all act before out_write().
+ *
+ * persist.vendor.openui.spk_guard_db is the attenuation in dB, 0..60, read
+ * once when the device is opened. Missing or out of range means 24. The gain
+ * is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which is -24.003 dB,
+ * so a full scale sample (32767) leaves as 2066, -24.006 dBFS. Rounding is
+ * always towards zero, never above the figure.
+ *
+ * While the guard attenuates:
+ *  - every stream is scaled, whatever its device (headphones too): the
+ *    routing of a stream can change under it and a stale check must not be
+ *    what lets full scale through;
+ *  - a buffer in a format that cannot be scaled is replaced by silence;
+ *  - streams whose samples never pass through out_write() (compress offload
+ *    and MMAP) and encoded formats are refused in adev_open_output_stream().
+ * Paths that stay inside the ADSP (voice call, FM, loopback) are not seen
+ * here: they are closed in the mixer paths of the device.
+ */
+#define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
+#define SPK_GUARD_DEFAULT_DB 24
+#define SPK_GUARD_MAX_DB 60
+#define SPK_GUARD_UNITY 32768
+
+static int32_t spk_guard_q15 = 2067; /* 24 dB, until spk_guard_init() */
+
+static void spk_guard_init(void)
+{
+    int32_t db = property_get_int32(SPK_GUARD_PROP, SPK_GUARD_DEFAULT_DB);
+
+    if (db < 0 || db > SPK_GUARD_MAX_DB) {
+        ALOGE("%s: %s=%d is not 0..%d, using %d dB", __func__, SPK_GUARD_PROP,
+              db, SPK_GUARD_MAX_DB, SPK_GUARD_DEFAULT_DB);
+        db = SPK_GUARD_DEFAULT_DB;
+    }
+    spk_guard_q15 = (int32_t)((double)SPK_GUARD_UNITY * pow(10.0, -(double)db / 20.0));
+    if (spk_guard_q15 > SPK_GUARD_UNITY)
+        spk_guard_q15 = SPK_GUARD_UNITY;
+    ALOGI("%s: speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)",
+          __func__, db, spk_guard_q15, SPK_GUARD_UNITY);
+}
+
+static bool spk_guard_active(void)
+{
+    return spk_guard_q15 < SPK_GUARD_UNITY;
+}
+
+static void spk_guard_apply(audio_format_t format, void *buffer, size_t bytes)
+{
+    const int32_t g = spk_guard_q15;
+    size_t i, n;
+
+    if (g >= SPK_GUARD_UNITY || buffer == NULL)
+        return;
+
+    switch (format) {
+    case AUDIO_FORMAT_PCM_16_BIT: {
+        int16_t *p = (int16_t *)buffer;
+        n = bytes / sizeof(int16_t);
+        for (i = 0; i < n; i++)
+            p[i] = (int16_t)(((int32_t)p[i] * g) / SPK_GUARD_UNITY);
+        break;
+    }
+    case AUDIO_FORMAT_PCM_32_BIT:
+    case AUDIO_FORMAT_PCM_8_24_BIT: {
+        int32_t *p = (int32_t *)buffer;
+        n = bytes / sizeof(int32_t);
+        for (i = 0; i < n; i++)
+            p[i] = (int32_t)(((int64_t)p[i] * g) / SPK_GUARD_UNITY);
+        break;
+    }
+    case AUDIO_FORMAT_PCM_24_BIT_PACKED: {
+        uint8_t *p = (uint8_t *)buffer;
+        n = bytes / 3;
+        for (i = 0; i < n; i++, p += 3) {
+            /* little endian, sign in the third byte */
+            int32_t v = (int32_t)p[0] | ((int32_t)p[1] << 8) |
+                        ((int32_t)(int8_t)p[2] * 65536);
+            v = (int32_t)(((int64_t)v * g) / SPK_GUARD_UNITY);
+            p[0] = (uint8_t)(v & 0xff);
+            p[1] = (uint8_t)((v >> 8) & 0xff);
+            p[2] = (uint8_t)((v >> 16) & 0xff);
+        }
+        break;
+    }
+    case AUDIO_FORMAT_PCM_FLOAT: {
+        float *p = (float *)buffer;
+        const float fg = (float)g / (float)SPK_GUARD_UNITY;
+        n = bytes / sizeof(float);
+        for (i = 0; i < n; i++)
+            p[i] *= fg;
+        break;
+    }
+    case AUDIO_FORMAT_PCM_8_BIT: {
+        uint8_t *p = (uint8_t *)buffer;
+        for (i = 0; i < bytes; i++)
+            p[i] = (uint8_t)(128 + (((int32_t)p[i] - 128) * g) / SPK_GUARD_UNITY);
+        break;
+    }
+    default:
+        /* not something that can be scaled: silence rather than full scale */
+        memset(buffer, 0, bytes);
+        break;
+    }
+}
+
+
 #ifdef NO_AUDIO_OUT
 static ssize_t out_write_for_no_output(struct audio_stream_out *stream,
                                        const void *buffer __unused, size_t bytes)
@@ -5809,6 +5923,14 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
 
     ATRACE_BEGIN("out_write");
     lock_output_stream(out);
+
+    /*
+     * OpenUI speaker guard: first thing, so that no path below (pcm, mmap
+     * write, format conversion, haptics, PCM over a compress device) sees
+     * the samples at their original level. Same in-place write on the
+     * caller's buffer as the "muted" case further down.
+     */
+    spk_guard_apply(out->format, (void *)buffer, bytes);
 
     if (CARD_STATUS_OFFLINE == out->card_status) {
 
@@ -7768,6 +7890,18 @@ int adev_open_output_stream(struct audio_hw_device *dev,
     }
 
     *stream_out = NULL;
+
+    /*
+     * OpenUI speaker guard: the samples of these streams would not pass
+     * through out_write(), so they cannot be attenuated there.
+     */
+    if (spk_guard_active() &&
+        ((flags & (AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_MMAP_NOIRQ)) ||
+         (config->format != AUDIO_FORMAT_DEFAULT && !audio_is_linear_pcm(config->format)))) {
+        ALOGE("%s: refused by the speaker guard: flags(%#x) format(%#x)",
+              __func__, flags, config->format);
+        return -EINVAL;
+    }
 
     pthread_mutex_lock(&adev->lock);
     if (out_get_stream(adev, handle) != NULL) {
@@ -10530,6 +10664,8 @@ static int adev_open(const hw_module_t *module, const char *name,
     }
 
     pthread_mutex_init(&adev->lock, (const pthread_mutexattr_t *) NULL);
+
+    spk_guard_init();
 
     // register audio ext hidl at the earliest
     audio_extn_hidl_init();
