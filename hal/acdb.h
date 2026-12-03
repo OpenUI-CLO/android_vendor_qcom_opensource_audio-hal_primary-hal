@@ -42,7 +42,9 @@ enum {
 struct mixer;
 /* Audio calibration related functions */
 typedef void (*acdb_deallocate_t)(void);
-typedef int  (*acdb_init_t)();
+typedef int  (*acdb_init_t)(const char *, char *, int);
+/* acdb_loader_init_ACDB() of the oldest loaders takes no arguments. */
+typedef int  (*acdb_init_legacy_t)(void);
 typedef int  (*acdb_init_v2_t)(const char *, char *, int);
 typedef int  (*acdb_init_v3_t)(const char *, char *, struct listnode *);
 typedef int  (*acdb_init_v4_t)(void *, int);

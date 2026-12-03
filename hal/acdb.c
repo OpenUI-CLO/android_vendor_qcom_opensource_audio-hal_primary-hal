@@ -215,7 +215,7 @@ int acdb_init_v2(struct mixer *mixer)
         key = key_info->cal_info.nKey;
         result = my_data->acdb_init_v2(snd_card_name, cvd_version, key);
     } else {
-        result = my_data->acdb_init();
+        result = ((acdb_init_legacy_t)my_data->acdb_init)();
     }
     ALOGD("%s: ACDB Instance ID support after ACDB init:%d\n",
           __func__, acdb_instance_id_support);
