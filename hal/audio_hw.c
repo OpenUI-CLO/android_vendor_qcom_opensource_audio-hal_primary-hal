@@ -5789,7 +5789,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *
  * persist.vendor.openui.spk_guard_db is the attenuation in dB, 0..60, read
  * once when the device is opened. Missing or out of range means 24. The gain
- * is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which is -24.003 dB,
+ * is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which is -24.002 dB,
  * so a full scale sample (32767) leaves as 2066, -24.006 dBFS. Rounding is
  * always towards zero, never above the figure.
  *
@@ -5802,6 +5802,10 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *    and MMAP) and encoded formats are refused in adev_open_output_stream().
  * Paths that stay inside the ADSP (voice call, FM, loopback) are not seen
  * here: they are closed in the mixer paths of the device.
+ *
+ * What is in force is said twice: in the log when the device is opened, and
+ * in the dump of the device ("dumpsys media.audio_flinger"), which does not
+ * roll over like the log does. The test scripts read either.
  */
 #define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
 #define SPK_GUARD_DEFAULT_DB 24
@@ -5809,6 +5813,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 #define SPK_GUARD_UNITY 32768
 
 static int32_t spk_guard_q15 = 2067; /* 24 dB, until spk_guard_init() */
+static int32_t spk_guard_db = SPK_GUARD_DEFAULT_DB;
 
 static void spk_guard_init(void)
 {
@@ -5822,6 +5827,7 @@ static void spk_guard_init(void)
     spk_guard_q15 = (int32_t)((double)SPK_GUARD_UNITY * pow(10.0, -(double)db / 20.0));
     if (spk_guard_q15 > SPK_GUARD_UNITY)
         spk_guard_q15 = SPK_GUARD_UNITY;
+    spk_guard_db = db;
     ALOGI("%s: speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)",
           __func__, db, spk_guard_q15, SPK_GUARD_UNITY);
 }
@@ -5829,6 +5835,12 @@ static void spk_guard_init(void)
 static bool spk_guard_active(void)
 {
     return spk_guard_q15 < SPK_GUARD_UNITY;
+}
+
+static void spk_guard_dump(int fd)
+{
+    dprintf(fd, "OpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)\n",
+            spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY);
 }
 
 static void spk_guard_apply(audio_format_t format, void *buffer, size_t bytes)
@@ -10424,8 +10436,9 @@ int adev_set_audio_port_config(struct audio_hw_device *dev,
 }
 
 static int adev_dump(const audio_hw_device_t *device __unused,
-                     int fd __unused)
+                     int fd)
 {
+    spk_guard_dump(fd);
     return 0;
 }
 
