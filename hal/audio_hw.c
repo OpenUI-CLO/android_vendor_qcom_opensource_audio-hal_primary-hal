@@ -5830,7 +5830,9 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * after the guard, until the level has been checked by ear. A
  * spk_guard_db left below 36 from an earlier test does not lower it. Every
  * line above ends in "acdb(on)" or "acdb(off)": what was asked for, not
- * whether the loader managed to start.
+ * whether the loader managed to start. With the calibration asked for, a
+ * spk_guard_acdb_db below 24 is refused (36 is used): the two properties
+ * together cannot leave the speaker with less than the guard of h4-3b.
  *
  * The switch is read from ro.vendor.openui.audio_acdb_boot, the copy that
  * init makes of the persist property once per boot (init.target.rc), never
@@ -5890,6 +5892,10 @@ static void spk_guard_init(void)
         if (adb < 0 || adb > SPK_GUARD_MAX_DB) {
             ALOGE("%s: %s=%d is not 0..%d, using %d dB", __func__, SPK_GUARD_ACDB_PROP,
                   adb, SPK_GUARD_MAX_DB, SPK_GUARD_ACDB_DEFAULT_DB);
+            adb = SPK_GUARD_ACDB_DEFAULT_DB;
+        } else if (adb < SPK_GUARD_DEFAULT_DB) {
+            ALOGE("%s: %s=%d is below %d with the ACDB asked for, using %d dB", __func__,
+                  SPK_GUARD_ACDB_PROP, adb, SPK_GUARD_DEFAULT_DB, SPK_GUARD_ACDB_DEFAULT_DB);
             adb = SPK_GUARD_ACDB_DEFAULT_DB;
         }
         if (adb > db)
