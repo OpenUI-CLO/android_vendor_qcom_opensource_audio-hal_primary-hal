@@ -772,6 +772,13 @@ struct audio_usecase *get_usecase_from_list(const struct audio_device *adev,
 
 bool is_offload_usecase(audio_usecase_t uc_id);
 
+/*
+ * OpenUI (h4-3c): whether the calibration of the ADSP was asked for with
+ * persist.vendor.openui.audio_acdb=1. Read once, in adev_open(). When it is
+ * not, libacdbloader is not even loaded. See the speaker guard in audio_hw.c.
+ */
+bool openui_acdb_requested(void);
+
 bool audio_is_true_native_stream_active(struct audio_device *adev);
 
 bool audio_is_dsd_native_stream_active(struct audio_device *adev);

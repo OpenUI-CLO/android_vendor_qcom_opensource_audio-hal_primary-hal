@@ -5817,14 +5817,49 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *    "Hal stream dump:" in a plain "dumpsys media.audio_flinger";
  *  - in the dump of the device, which AudioFlinger only asks for with
  *    "dumpsys media.audio_flinger --hal" (or --all).
+ *
+ * With the calibration of the ADSP (h4-3c). persist.vendor.openui.audio_acdb=1
+ * makes platform_init() load libacdbloader, and from then on the ADSP runs
+ * whatever the .acdb files say on these samples AFTER this guard: the COPP
+ * topology of the device and, on the speaker of tucana, an AFE topology
+ * with the amplifier algorithm of the vendor (0x1000b910). Their gain
+ * cannot be read from the files, so what leaves the ADSP is no longer what
+ * leaves here. While the calibration is asked for, the attenuation is the
+ * larger of the figure above and persist.vendor.openui.spk_guard_acdb_db
+ * (0..60; missing or out of range means 36): 12 dB of room for a gain
+ * after the guard, until the level has been checked by ear. A
+ * spk_guard_db left below 36 from an earlier test does not lower it. Every
+ * line above ends in "acdb(on)" or "acdb(off)": what was asked for, not
+ * whether the loader managed to start.
  */
 #define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
 #define SPK_GUARD_DEFAULT_DB 24
+#define SPK_GUARD_ACDB_PROP "persist.vendor.openui.spk_guard_acdb_db"
+#define SPK_GUARD_ACDB_DEFAULT_DB 36
 #define SPK_GUARD_MAX_DB 60
 #define SPK_GUARD_UNITY 32768
+#define OPENUI_ACDB_PROP "persist.vendor.openui.audio_acdb"
 
 static int32_t spk_guard_q15 = 2067; /* 24 dB, until spk_guard_init() */
 static int32_t spk_guard_db = SPK_GUARD_DEFAULT_DB;
+static int openui_acdb = -1; /* not read yet */
+
+/*
+ * Whether the calibration of the ADSP was asked for. Read once: the guard
+ * and platform_init() must see the same answer. First called from
+ * adev_open(), before any other thread of the HAL exists.
+ */
+bool openui_acdb_requested(void)
+{
+    if (openui_acdb < 0)
+        openui_acdb = property_get_bool(OPENUI_ACDB_PROP, false) ? 1 : 0;
+    return openui_acdb == 1;
+}
+
+static const char *spk_guard_acdb_str(void)
+{
+    return openui_acdb_requested() ? "on" : "off";
+}
 
 static void spk_guard_init(void)
 {
@@ -5835,12 +5870,23 @@ static void spk_guard_init(void)
               db, SPK_GUARD_MAX_DB, SPK_GUARD_DEFAULT_DB);
         db = SPK_GUARD_DEFAULT_DB;
     }
+    if (openui_acdb_requested()) {
+        int32_t adb = property_get_int32(SPK_GUARD_ACDB_PROP, SPK_GUARD_ACDB_DEFAULT_DB);
+
+        if (adb < 0 || adb > SPK_GUARD_MAX_DB) {
+            ALOGE("%s: %s=%d is not 0..%d, using %d dB", __func__, SPK_GUARD_ACDB_PROP,
+                  adb, SPK_GUARD_MAX_DB, SPK_GUARD_ACDB_DEFAULT_DB);
+            adb = SPK_GUARD_ACDB_DEFAULT_DB;
+        }
+        if (adb > db)
+            db = adb;
+    }
     spk_guard_q15 = (int32_t)((double)SPK_GUARD_UNITY * pow(10.0, -(double)db / 20.0));
     if (spk_guard_q15 > SPK_GUARD_UNITY)
         spk_guard_q15 = SPK_GUARD_UNITY;
     spk_guard_db = db;
-    ALOGI("%s: speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)",
-          __func__, db, spk_guard_q15, SPK_GUARD_UNITY);
+    ALOGI("%s: speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)",
+          __func__, db, spk_guard_q15, SPK_GUARD_UNITY, spk_guard_acdb_str());
 }
 
 static bool spk_guard_active(void)
@@ -5850,8 +5896,8 @@ static bool spk_guard_active(void)
 
 static void spk_guard_dump(int fd, const char *prefix)
 {
-    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)\n",
-            prefix, spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY);
+    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)\n",
+            prefix, spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY, spk_guard_acdb_str());
 }
 
 /*
@@ -5879,9 +5925,10 @@ static void spk_guard_log_start(const struct stream_out *out)
             break;
         }
     }
-    ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x)",
+    ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x) acdb(%s)",
           spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY, what,
-          out->usecase, use_case_table[out->usecase], out->format);
+          out->usecase, use_case_table[out->usecase], out->format,
+          spk_guard_acdb_str());
 }
 
 static void spk_guard_apply(audio_format_t format, void *buffer, size_t bytes)
