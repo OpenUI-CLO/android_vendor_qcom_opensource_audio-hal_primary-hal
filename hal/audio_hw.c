@@ -5826,12 +5826,16 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * cannot be read from the files, so what leaves the ADSP is no longer what
  * leaves here. While the calibration is asked for, the attenuation is the
  * larger of the figure above and persist.vendor.openui.spk_guard_acdb_db
- * (0..60; missing or out of range means 36): 12 dB of room for a gain
- * after the guard, until the level has been checked by ear. A
- * spk_guard_db left below 36 from an earlier test does not lower it. Every
+ * (0..60; missing or out of range means 60, gain 32/32768). The default is
+ * the level of the first test with the calibration: a boot that asks for
+ * the calibration and forgot this property comes up at 60 dB, not at the
+ * lowest step. 48 and then 36 are explicit setprops, one step at a time
+ * as the level is checked by ear; 36 (12 dB of room for a gain after the
+ * guard) is the least the test scripts accept. A spk_guard_db left lower
+ * from an earlier test does not lower it. Every
  * line above ends in "acdb(on)" or "acdb(off)": what was asked for, not
  * whether the loader managed to start. With the calibration asked for, a
- * spk_guard_acdb_db below 24 is refused (36 is used): the two properties
+ * spk_guard_acdb_db below 24 is refused (60 is used): the two properties
  * together cannot leave the speaker with less than the guard of h4-3b.
  *
  * The switch is read from ro.vendor.openui.audio_acdb_boot, the copy that
@@ -5849,7 +5853,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 #define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
 #define SPK_GUARD_DEFAULT_DB 24
 #define SPK_GUARD_ACDB_PROP "persist.vendor.openui.spk_guard_acdb_db"
-#define SPK_GUARD_ACDB_DEFAULT_DB 36
+#define SPK_GUARD_ACDB_DEFAULT_DB 60
 #define SPK_GUARD_MAX_DB 60
 #define SPK_GUARD_UNITY 32768
 #define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
