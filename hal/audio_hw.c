@@ -5876,9 +5876,53 @@ bool openui_acdb_requested(void)
     return openui_acdb == 1;
 }
 
+/*
+ * OpenUI (h4-3c2): which part of the ACDB the kernel lets through in this
+ * boot. persist.vendor.openui.audio_acdb_cut, copied once per boot by init
+ * to ro.vendor.openui.audio_acdb_cut_boot (missing or empty: "full", the
+ * whole ACDB of h4-3c). platform_init() hands it to the kernel (mixer
+ * control "OpenUI ACDB Cut") before the loader is opened, and says here
+ * whether it is in force; when it is not, the loader is not opened at all.
+ * Only meaningful with the ACDB asked for.
+ */
+#define OPENUI_ACDB_CUT_PROP "ro.vendor.openui.audio_acdb_cut_boot"
+static char openui_cut[PROPERTY_VALUE_MAX];
+static int openui_cut_state; /* 0: not handed to the kernel yet, 1: in force, -1: refused */
+
+const char *openui_acdb_cut_requested(void)
+{
+    if (openui_cut[0] == '\0') {
+        property_get(OPENUI_ACDB_CUT_PROP, openui_cut, "full");
+        if (openui_cut[0] == '\0')
+            strlcpy(openui_cut, "full", sizeof(openui_cut));
+    }
+    return openui_cut;
+}
+
+void openui_acdb_cut_result(bool in_force)
+{
+    openui_cut_state = in_force ? 1 : -1;
+}
+
 static const char *spk_guard_acdb_str(void)
 {
     return openui_acdb_requested() ? "on" : "off";
+}
+
+/*
+ * What follows "acdb(on)" in the lines of the guard: " cut(<variant>)",
+ * with ",refused" when the kernel did not take it (then the loader was not
+ * opened). Nothing with the ACDB off.
+ */
+static const char *spk_guard_cut_str(char *buf, size_t len)
+{
+    if (!openui_acdb_requested()) {
+        buf[0] = '\0';
+        return buf;
+    }
+    snprintf(buf, len, " cut(%s%s)", openui_acdb_cut_requested(),
+             openui_cut_state < 0 ? ",refused" : "");
+    return buf;
 }
 
 static void spk_guard_init(void)
@@ -5909,8 +5953,10 @@ static void spk_guard_init(void)
     if (spk_guard_q15 > SPK_GUARD_UNITY)
         spk_guard_q15 = SPK_GUARD_UNITY;
     spk_guard_db = db;
-    ALOGI("%s: speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)",
-          __func__, db, spk_guard_q15, SPK_GUARD_UNITY, spk_guard_acdb_str());
+    char cut[PROPERTY_VALUE_MAX + 16];
+    ALOGI("%s: speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)%s",
+          __func__, db, spk_guard_q15, SPK_GUARD_UNITY, spk_guard_acdb_str(),
+          spk_guard_cut_str(cut, sizeof(cut)));
 }
 
 static bool spk_guard_active(void)
@@ -5920,8 +5966,10 @@ static bool spk_guard_active(void)
 
 static void spk_guard_dump(int fd, const char *prefix)
 {
-    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)\n",
-            prefix, spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY, spk_guard_acdb_str());
+    char cut[PROPERTY_VALUE_MAX + 16];
+    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)%s\n",
+            prefix, spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY, spk_guard_acdb_str(),
+            spk_guard_cut_str(cut, sizeof(cut)));
 }
 
 /*
@@ -5949,10 +5997,81 @@ static void spk_guard_log_start(const struct stream_out *out)
             break;
         }
     }
-    ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x) acdb(%s)",
+    char cut[PROPERTY_VALUE_MAX + 16];
+    ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x) acdb(%s)%s",
           spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY, what,
           out->usecase, use_case_table[out->usecase], out->format,
-          spk_guard_acdb_str());
+          spk_guard_acdb_str(), spk_guard_cut_str(cut, sizeof(cut)));
+}
+
+/*
+ * OpenUI (h4-3c2): starts that fail in a row. With the ADSP stuck (h4-3c,
+ * ACDB on) every start_output_stream() failed and AudioFlinger tried again
+ * on its next write, about every 150 ms: 65 starts in 10 s, each one
+ * powering the amplifier for a few ms. Every failure is said here; from the
+ * third in a row on, out_write() does not try again for a while (2 s, then
+ * twice as long each time, at most 30 s): it returns as it does for any
+ * failed start, after sleeping the length of the buffer, with no PCM opened
+ * and no device enabled. One stream that starts clears it all. It is shared
+ * by all output streams, under adev->lock. The guard does not change.
+ */
+#define OPENUI_START_FAILS_BEFORE_HOLDOFF 3
+#define OPENUI_START_HOLDOFF_FIRST_MS 2000
+#define OPENUI_START_HOLDOFF_MAX_MS 30000
+
+static int openui_start_fails;            /* in a row */
+static int openui_start_holdoff_ms;       /* length of the current hold-off */
+static int64_t openui_start_holdoff_until_ns;
+static bool openui_start_holdoff_said;
+
+/* adev->lock held. True when this start must not be tried now. */
+static bool openui_start_held_off(const struct stream_out *out)
+{
+    const int64_t now = systemTime(SYSTEM_TIME_MONOTONIC);
+
+    if (openui_start_holdoff_until_ns == 0 || now >= openui_start_holdoff_until_ns)
+        return false;
+    if (!openui_start_holdoff_said) {
+        openui_start_holdoff_said = true;
+        ALOGE("speaker guard: stream start held off %d ms after %d failures in a row: usecase(%d: %s)",
+              openui_start_holdoff_ms, openui_start_fails,
+              out->usecase, use_case_table[out->usecase]);
+    }
+    return true;
+}
+
+/* adev->lock held. */
+static void openui_start_failed(const struct stream_out *out, int ret)
+{
+    char cut[PROPERTY_VALUE_MAX + 16];
+
+    openui_start_fails++;
+    ALOGE("speaker guard: stream start FAILED (ret %d): usecase(%d: %s) devices(%#x) fails_in_row(%d) acdb(%s)%s",
+          ret, out->usecase, use_case_table[out->usecase],
+          get_device_types(&out->device_list), openui_start_fails,
+          spk_guard_acdb_str(), spk_guard_cut_str(cut, sizeof(cut)));
+    if (openui_start_fails < OPENUI_START_FAILS_BEFORE_HOLDOFF)
+        return;
+    if (openui_start_holdoff_ms == 0)
+        openui_start_holdoff_ms = OPENUI_START_HOLDOFF_FIRST_MS;
+    else if (openui_start_holdoff_ms < OPENUI_START_HOLDOFF_MAX_MS)
+        openui_start_holdoff_ms *= 2;
+    if (openui_start_holdoff_ms > OPENUI_START_HOLDOFF_MAX_MS)
+        openui_start_holdoff_ms = OPENUI_START_HOLDOFF_MAX_MS;
+    openui_start_holdoff_until_ns = systemTime(SYSTEM_TIME_MONOTONIC) +
+                                    (int64_t)openui_start_holdoff_ms * 1000000LL;
+    openui_start_holdoff_said = false;
+}
+
+/* adev->lock held. */
+static void openui_start_ok(void)
+{
+    if (openui_start_fails > 0)
+        ALOGI("speaker guard: stream started after %d failures in a row", openui_start_fails);
+    openui_start_fails = 0;
+    openui_start_holdoff_ms = 0;
+    openui_start_holdoff_until_ns = 0;
+    openui_start_holdoff_said = false;
 }
 
 static void spk_guard_apply(audio_format_t format, void *buffer, size_t bytes)
@@ -6152,16 +6271,24 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         const int64_t startNs = systemTime(SYSTEM_TIME_MONOTONIC);
 
         pthread_mutex_lock(&adev->lock);
+        if (openui_start_held_off(out)) {
+            out->standby = true;
+            pthread_mutex_unlock(&adev->lock);
+            ret = -EIO;
+            goto exit;
+        }
         if (out->usecase == USECASE_COMPRESS_VOIP_CALL)
             ret = voice_extn_compress_voip_start_output_stream(out);
         else
             ret = start_output_stream(out);
         /* ToDo: If use case is compress offload should return 0 */
         if (ret != 0) {
+            openui_start_failed(out, ret);
             out->standby = true;
             pthread_mutex_unlock(&adev->lock);
             goto exit;
         }
+        openui_start_ok();
         out->started = 1;
         out->last_fifo_valid = false; // we're coming out of standby, last_fifo isn't valid.
         spk_guard_log_start(out);

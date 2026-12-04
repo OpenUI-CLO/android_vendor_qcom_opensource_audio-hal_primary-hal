@@ -2887,6 +2887,61 @@ cleanup:
     return result;
 }
 
+/*
+ * OpenUI (h4-3c2): hand the part of the ACDB asked for in this boot to the
+ * kernel, before the loader is opened. The kernel (techpack/audio,
+ * audio_calibration.c) drops the calibration types that the variant leaves
+ * out at /dev/msm_audio_cal, before any driver or the ADSP sees them, and
+ * keeps the first variant it is given (or "full", if the loader talks to
+ * it first) until the phone reboots. True when the variant is in force;
+ * then, and only then, the loader may be opened. A kernel without the
+ * control is only accepted for "full", the whole ACDB of h4-3c: any other
+ * variant without the kernel that applies it would end in the whole ACDB.
+ */
+#define OPENUI_ACDB_CUT_CTL "OpenUI ACDB Cut"
+
+static bool openui_acdb_cut_apply(struct mixer *mixer)
+{
+    const char *cut = openui_acdb_cut_requested();
+    struct mixer_ctl *ctl = mixer ? mixer_get_ctl_by_name(mixer, OPENUI_ACDB_CUT_CTL) : NULL;
+    const char *now;
+    unsigned int i, n;
+    bool known = false;
+    int ret, idx;
+
+    if (ctl == NULL) {
+        if (!strcmp(cut, "full")) {
+            ALOGW("%s: OpenUI: ACDB cut(full): the kernel has no \"%s\" control: whole ACDB, as in h4-3c",
+                  __func__, OPENUI_ACDB_CUT_CTL);
+            return true;
+        }
+        ALOGE("%s: OpenUI: ACDB cut(%s) NOT set (%d): the kernel has no \"%s\" control: ACDB not initialized",
+              __func__, cut, -ENOENT, OPENUI_ACDB_CUT_CTL);
+        return false;
+    }
+    n = mixer_ctl_get_num_enums(ctl);
+    for (i = 0; i < n; i++) {
+        const char *s = mixer_ctl_get_enum_string(ctl, i);
+        if (s && !strcmp(s, cut))
+            known = true;
+    }
+    if (!known) {
+        ALOGE("%s: OpenUI: ACDB cut(%s) NOT set (%d): not a variant of the kernel: ACDB not initialized",
+              __func__, cut, -EINVAL);
+        return false;
+    }
+    ret = mixer_ctl_set_enum_by_string(ctl, cut);
+    idx = mixer_ctl_get_value(ctl, 0);
+    now = (idx >= 0) ? mixer_ctl_get_enum_string(ctl, (unsigned int)idx) : NULL;
+    if (ret != 0 || now == NULL || strcmp(now, cut)) {
+        ALOGE("%s: OpenUI: ACDB cut(%s) NOT set (%d): the kernel has cut(%s) for this boot: ACDB not initialized",
+              __func__, cut, ret, now ? now : "?");
+        return false;
+    }
+    ALOGI("%s: OpenUI: ACDB cut(%s) set in the kernel", __func__, cut);
+    return true;
+}
+
 #define MAX_PATH             (256)
 #define THERMAL_SYSFS "/sys/class/thermal"
 #define TZ_TYPE "/sys/class/thermal/thermal_zone%d/type"
@@ -3531,17 +3586,28 @@ void *platform_init(struct audio_device *adev)
      * the ADSP on its default topologies. With it, the speaker guard of
      * audio_hw.c attenuates more (the ADSP then processes after the guard).
      */
+    bool openui_cut_ok = false;
     if (openui_acdb_requested()) {
-        my_data->acdb_handle = dlopen(LIB_ACDB_LOADER, RTLD_NOW);
-        ALOGI("%s: OpenUI: ACDB asked for (ro.vendor.openui.audio_acdb_boot): %s %s",
-              __func__, LIB_ACDB_LOADER, my_data->acdb_handle ? "loaded" : "NOT loaded");
+        /* h4-3c2: the variant first; without it in force, no loader at all. */
+        openui_cut_ok = openui_acdb_cut_apply(adev->mixer);
+        openui_acdb_cut_result(openui_cut_ok);
+        if (openui_cut_ok) {
+            my_data->acdb_handle = dlopen(LIB_ACDB_LOADER, RTLD_NOW);
+            ALOGI("%s: OpenUI: ACDB asked for (ro.vendor.openui.audio_acdb_boot), cut(%s): %s %s",
+                  __func__, openui_acdb_cut_requested(), LIB_ACDB_LOADER,
+                  my_data->acdb_handle ? "loaded" : "NOT loaded");
+        } else {
+            my_data->acdb_handle = NULL;
+            ALOGE("%s: OpenUI: ACDB asked for, cut(%s) not in force: %s not loaded, no calibration",
+                  __func__, openui_acdb_cut_requested(), LIB_ACDB_LOADER);
+        }
     } else {
         my_data->acdb_handle = NULL;
         ALOGI("%s: OpenUI: ACDB not asked for (ro.vendor.openui.audio_acdb_boot): %s not loaded, no calibration",
               __func__, LIB_ACDB_LOADER);
     }
     if (my_data->acdb_handle == NULL) {
-        if (openui_acdb_requested())
+        if (openui_acdb_requested() && openui_cut_ok)
             ALOGE("%s: DLOPEN failed for %s: %s", __func__, LIB_ACDB_LOADER, dlerror());
     } else {
         ALOGV("%s: DLOPEN successful for %s", __func__, LIB_ACDB_LOADER);

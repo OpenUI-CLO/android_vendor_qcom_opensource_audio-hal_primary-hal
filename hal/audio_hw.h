@@ -780,6 +780,14 @@ bool is_offload_usecase(audio_usecase_t uc_id);
  */
 bool openui_acdb_requested(void);
 
+/*
+ * OpenUI (h4-3c2): the part of the ACDB asked for in this boot,
+ * ro.vendor.openui.audio_acdb_cut_boot ("full" when missing), and whether
+ * platform_init() got the kernel to apply it.
+ */
+const char *openui_acdb_cut_requested(void);
+void openui_acdb_cut_result(bool in_force);
+
 bool audio_is_true_native_stream_active(struct audio_device *adev);
 
 bool audio_is_dsd_native_stream_active(struct audio_device *adev);
