@@ -387,6 +387,12 @@ struct stream_out {
     audio_output_flags_t flags;
     char profile[MAX_STREAM_PROFILE_STR_LEN];
     audio_usecase_t usecase;
+    /* OpenUI (h4-3c2): starts of this stream that failed in a row, and the
+     * hold-off they set (only with the ACDB on). Under adev->lock. */
+    int openui_start_fails;
+    int openui_start_holdoff_ms;
+    int64_t openui_start_holdoff_until_ns;
+    bool openui_start_holdoff_said;
     /* Array of supported channel mask configurations. +1 so that the last entry is always 0 */
     audio_channel_mask_t supported_channel_masks[MAX_SUPPORTED_CHANNEL_MASKS + 1];
     audio_format_t supported_formats[MAX_SUPPORTED_FORMATS+1];

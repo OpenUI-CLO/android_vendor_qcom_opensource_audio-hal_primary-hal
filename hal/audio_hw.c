@@ -6012,66 +6012,70 @@ static void spk_guard_log_start(const struct stream_out *out)
  * third in a row on, out_write() does not try again for a while (2 s, then
  * twice as long each time, at most 30 s): it returns as it does for any
  * failed start, after sleeping the length of the buffer, with no PCM opened
- * and no device enabled. One stream that starts clears it all. It is shared
- * by all output streams, under adev->lock. The guard does not change.
+ * and no device enabled. One start of that stream that works clears it.
+ * The count and the hold-off belong to each output stream (struct
+ * stream_out), so that a stream that keeps failing for its own reasons
+ * (A2DP or SCO not ready yet: -EAGAIN) never holds off the others, such as
+ * a ringtone or an alarm on the speaker. The hold-off only applies with
+ * the ACDB on (the only case where the ADSP got stuck); with the ACDB off
+ * failures are only logged and every start is tried as in phase A.
+ * Under adev->lock. The guard does not change.
  */
 #define OPENUI_START_FAILS_BEFORE_HOLDOFF 3
 #define OPENUI_START_HOLDOFF_FIRST_MS 2000
 #define OPENUI_START_HOLDOFF_MAX_MS 30000
 
-static int openui_start_fails;            /* in a row */
-static int openui_start_holdoff_ms;       /* length of the current hold-off */
-static int64_t openui_start_holdoff_until_ns;
-static bool openui_start_holdoff_said;
-
 /* adev->lock held. True when this start must not be tried now. */
-static bool openui_start_held_off(const struct stream_out *out)
+static bool openui_start_held_off(struct stream_out *out)
 {
     const int64_t now = systemTime(SYSTEM_TIME_MONOTONIC);
 
-    if (openui_start_holdoff_until_ns == 0 || now >= openui_start_holdoff_until_ns)
+    if (out->openui_start_holdoff_until_ns == 0 ||
+        now >= out->openui_start_holdoff_until_ns)
         return false;
-    if (!openui_start_holdoff_said) {
-        openui_start_holdoff_said = true;
+    if (!out->openui_start_holdoff_said) {
+        out->openui_start_holdoff_said = true;
         ALOGE("speaker guard: stream start held off %d ms after %d failures in a row: usecase(%d: %s)",
-              openui_start_holdoff_ms, openui_start_fails,
+              out->openui_start_holdoff_ms, out->openui_start_fails,
               out->usecase, use_case_table[out->usecase]);
     }
     return true;
 }
 
 /* adev->lock held. */
-static void openui_start_failed(const struct stream_out *out, int ret)
+static void openui_start_failed(struct stream_out *out, int ret)
 {
     char cut[PROPERTY_VALUE_MAX + 16];
 
-    openui_start_fails++;
+    out->openui_start_fails++;
     ALOGE("speaker guard: stream start FAILED (ret %d): usecase(%d: %s) devices(%#x) fails_in_row(%d) acdb(%s)%s",
           ret, out->usecase, use_case_table[out->usecase],
-          get_device_types(&out->device_list), openui_start_fails,
+          get_device_types(&out->device_list), out->openui_start_fails,
           spk_guard_acdb_str(), spk_guard_cut_str(cut, sizeof(cut)));
-    if (openui_start_fails < OPENUI_START_FAILS_BEFORE_HOLDOFF)
+    if (!openui_acdb_requested() ||
+        out->openui_start_fails < OPENUI_START_FAILS_BEFORE_HOLDOFF)
         return;
-    if (openui_start_holdoff_ms == 0)
-        openui_start_holdoff_ms = OPENUI_START_HOLDOFF_FIRST_MS;
-    else if (openui_start_holdoff_ms < OPENUI_START_HOLDOFF_MAX_MS)
-        openui_start_holdoff_ms *= 2;
-    if (openui_start_holdoff_ms > OPENUI_START_HOLDOFF_MAX_MS)
-        openui_start_holdoff_ms = OPENUI_START_HOLDOFF_MAX_MS;
-    openui_start_holdoff_until_ns = systemTime(SYSTEM_TIME_MONOTONIC) +
-                                    (int64_t)openui_start_holdoff_ms * 1000000LL;
-    openui_start_holdoff_said = false;
+    if (out->openui_start_holdoff_ms == 0)
+        out->openui_start_holdoff_ms = OPENUI_START_HOLDOFF_FIRST_MS;
+    else if (out->openui_start_holdoff_ms < OPENUI_START_HOLDOFF_MAX_MS)
+        out->openui_start_holdoff_ms *= 2;
+    if (out->openui_start_holdoff_ms > OPENUI_START_HOLDOFF_MAX_MS)
+        out->openui_start_holdoff_ms = OPENUI_START_HOLDOFF_MAX_MS;
+    out->openui_start_holdoff_until_ns = systemTime(SYSTEM_TIME_MONOTONIC) +
+            (int64_t)out->openui_start_holdoff_ms * 1000000LL;
+    out->openui_start_holdoff_said = false;
 }
 
 /* adev->lock held. */
-static void openui_start_ok(void)
+static void openui_start_ok(struct stream_out *out)
 {
-    if (openui_start_fails > 0)
-        ALOGI("speaker guard: stream started after %d failures in a row", openui_start_fails);
-    openui_start_fails = 0;
-    openui_start_holdoff_ms = 0;
-    openui_start_holdoff_until_ns = 0;
-    openui_start_holdoff_said = false;
+    if (out->openui_start_fails > 0)
+        ALOGI("speaker guard: stream started after %d failures in a row: usecase(%d: %s)",
+              out->openui_start_fails, out->usecase, use_case_table[out->usecase]);
+    out->openui_start_fails = 0;
+    out->openui_start_holdoff_ms = 0;
+    out->openui_start_holdoff_until_ns = 0;
+    out->openui_start_holdoff_said = false;
 }
 
 static void spk_guard_apply(audio_format_t format, void *buffer, size_t bytes)
@@ -6288,7 +6292,7 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
             pthread_mutex_unlock(&adev->lock);
             goto exit;
         }
-        openui_start_ok();
+        openui_start_ok(out);
         out->started = 1;
         out->last_fifo_valid = false; // we're coming out of standby, last_fifo isn't valid.
         spk_guard_log_start(out);
