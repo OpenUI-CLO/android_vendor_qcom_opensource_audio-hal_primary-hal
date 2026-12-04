@@ -4713,6 +4713,9 @@ int out_standby_l(struct audio_stream *stream)
     return 0;
 }
 
+/* OpenUI speaker guard, defined before out_write() */
+static void spk_guard_dump(int fd, const char *prefix);
+
 static int out_dump(const struct audio_stream *stream, int fd)
 {
     struct stream_out *out = (struct stream_out *)stream;
@@ -4721,6 +4724,7 @@ static int out_dump(const struct audio_stream *stream, int fd)
     // but it isn't necessary for these variables.
     // If we're not in standby, we may be blocked on a write.
     const bool locked = (pthread_mutex_trylock(&out->lock) == 0);
+    spk_guard_dump(fd, "      ");
     dprintf(fd, "      Standby: %s\n", out->standby ? "yes" : "no");
     dprintf(fd, "      Frames written: %lld\n", (long long)out->written);
 
@@ -5803,9 +5807,16 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * Paths that stay inside the ADSP (voice call, FM, loopback) are not seen
  * here: they are closed in the mixer paths of the device.
  *
- * What is in force is said twice: in the log when the device is opened, and
- * in the dump of the device ("dumpsys media.audio_flinger"), which does not
- * roll over like the log does. The test scripts read either.
+ * What is in force is said in four places, and the test scripts read any:
+ *  - in the log when the device is opened. The device is opened once, early
+ *    in the boot, and the main log buffer has rolled over by the time
+ *    anybody looks: on its own this line is not evidence;
+ *  - in the log every time a stream leaves standby (out_write()), with what
+ *    is done to that stream: this one sits next to each playback;
+ *  - in the dump of every output stream, which AudioFlinger prints under
+ *    "Hal stream dump:" in a plain "dumpsys media.audio_flinger";
+ *  - in the dump of the device, which AudioFlinger only asks for with
+ *    "dumpsys media.audio_flinger --hal" (or --all).
  */
 #define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
 #define SPK_GUARD_DEFAULT_DB 24
@@ -5837,10 +5848,40 @@ static bool spk_guard_active(void)
     return spk_guard_q15 < SPK_GUARD_UNITY;
 }
 
-static void spk_guard_dump(int fd)
+static void spk_guard_dump(int fd, const char *prefix)
 {
-    dprintf(fd, "OpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)\n",
-            spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY);
+    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)\n",
+            prefix, spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY);
+}
+
+/*
+ * One line per stream that leaves standby: what spk_guard_apply() does to
+ * the buffers of this stream from here on. Keep the switch in step with it.
+ */
+static void spk_guard_log_start(const struct stream_out *out)
+{
+    const char *what;
+
+    if (!spk_guard_active()) {
+        what = "not attenuated";
+    } else {
+        switch (out->format) {
+        case AUDIO_FORMAT_PCM_16_BIT:
+        case AUDIO_FORMAT_PCM_32_BIT:
+        case AUDIO_FORMAT_PCM_8_24_BIT:
+        case AUDIO_FORMAT_PCM_24_BIT_PACKED:
+        case AUDIO_FORMAT_PCM_FLOAT:
+        case AUDIO_FORMAT_PCM_8_BIT:
+            what = "samples attenuated";
+            break;
+        default:
+            what = "format cannot be scaled, silenced";
+            break;
+        }
+    }
+    ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x)",
+          spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY, what,
+          out->usecase, use_case_table[out->usecase], out->format);
 }
 
 static void spk_guard_apply(audio_format_t format, void *buffer, size_t bytes)
@@ -6052,6 +6093,7 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         }
         out->started = 1;
         out->last_fifo_valid = false; // we're coming out of standby, last_fifo isn't valid.
+        spk_guard_log_start(out);
 
         if ((last_known_cal_step != -1) && (adev->platform != NULL)) {
             ALOGD("%s: retry previous failed cal level set", __func__);
@@ -10438,7 +10480,7 @@ int adev_set_audio_port_config(struct audio_hw_device *dev,
 static int adev_dump(const audio_hw_device_t *device __unused,
                      int fd)
 {
-    spk_guard_dump(fd);
+    spk_guard_dump(fd, "");
     return 0;
 }
 
