@@ -5468,6 +5468,14 @@ int platform_send_audio_calibration(void *platform, struct audio_usecase *usecas
         else
             acdb_dev_type = ACDB_DEV_TYPE_IN;
 
+        /* OpenUI (h4-3c): one line per calibration handed to the loader. */
+        if (my_data->acdb_send_audio_cal_v4 || my_data->acdb_send_audio_cal_v3 ||
+            my_data->acdb_send_audio_cal)
+            ALOGI("%s: OpenUI: ACDB calibration sent: snd_device(%d: %s) acdb_id(%d) app_type(%d) rate(%d) initialized(%d)",
+                  __func__, new_snd_device[i],
+                  platform_get_snd_device_name(new_snd_device[i]), acdb_dev_id,
+                  app_type, sample_rate, my_data->is_acdb_initialized);
+
         if (my_data->acdb_send_audio_cal_v4) {
             my_data->acdb_send_audio_cal_v4(acdb_dev_id, acdb_dev_type,
                                             app_type, sample_rate, i,
