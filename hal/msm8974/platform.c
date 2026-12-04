@@ -3525,18 +3525,19 @@ void *platform_init(struct audio_device *adev)
     my_data->voice_feature_set = VOICE_FEATURE_SET_DEFAULT;
     /*
      * OpenUI (h4-3c): the loader of MIUI and its .acdb files are in the
-     * image, but they are only used when persist.vendor.openui.audio_acdb=1.
+     * image, but they are only used when persist.vendor.openui.audio_acdb=1
+     * at boot (init copies it to ro.vendor.openui.audio_acdb_boot).
      * Without it the HAL is where h4-3b left it: no handle, no calibration,
      * the ADSP on its default topologies. With it, the speaker guard of
      * audio_hw.c attenuates more (the ADSP then processes after the guard).
      */
     if (openui_acdb_requested()) {
         my_data->acdb_handle = dlopen(LIB_ACDB_LOADER, RTLD_NOW);
-        ALOGI("%s: OpenUI: ACDB asked for (persist.vendor.openui.audio_acdb): %s %s",
+        ALOGI("%s: OpenUI: ACDB asked for (ro.vendor.openui.audio_acdb_boot): %s %s",
               __func__, LIB_ACDB_LOADER, my_data->acdb_handle ? "loaded" : "NOT loaded");
     } else {
         my_data->acdb_handle = NULL;
-        ALOGI("%s: OpenUI: ACDB not asked for (persist.vendor.openui.audio_acdb): %s not loaded, no calibration",
+        ALOGI("%s: OpenUI: ACDB not asked for (ro.vendor.openui.audio_acdb_boot): %s not loaded, no calibration",
               __func__, LIB_ACDB_LOADER);
     }
     if (my_data->acdb_handle == NULL) {

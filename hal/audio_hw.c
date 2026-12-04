@@ -5819,7 +5819,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *    "dumpsys media.audio_flinger --hal" (or --all).
  *
  * With the calibration of the ADSP (h4-3c). persist.vendor.openui.audio_acdb=1
- * makes platform_init() load libacdbloader, and from then on the ADSP runs
+ * and a reboot make platform_init() load libacdbloader, and from then on the ADSP runs
  * whatever the .acdb files say on these samples AFTER this guard: the COPP
  * topology of the device and, on the speaker of tucana, an AFE topology
  * with the amplifier algorithm of the vendor (0x1000b910). Their gain
@@ -5831,6 +5831,18 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * spk_guard_db left below 36 from an earlier test does not lower it. Every
  * line above ends in "acdb(on)" or "acdb(off)": what was asked for, not
  * whether the loader managed to start.
+ *
+ * The switch is read from ro.vendor.openui.audio_acdb_boot, the copy that
+ * init makes of the persist property once per boot (init.target.rc), never
+ * from the persist property itself. The kernel keeps what the loader gave
+ * it after this process dies: the AFE and ADM topology calibration types
+ * have no dealloc callback (q6afe.c, msm-pcm-routing-v2.c), so the acdb_id
+ * to topology pairs, and the custom topologies in the ADSP, last until the
+ * phone reboots. A HAL restarted after "setprop ...audio_acdb 0" would
+ * otherwise come back with acdb(off) and 24 dB while the ADSP still ran
+ * the modules of the .acdb. With the copy, every HAL process of one boot
+ * takes the same decision, loader and guard, and a change of the persist
+ * property only counts after a reboot.
  */
 #define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
 #define SPK_GUARD_DEFAULT_DB 24
@@ -5838,16 +5850,18 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 #define SPK_GUARD_ACDB_DEFAULT_DB 36
 #define SPK_GUARD_MAX_DB 60
 #define SPK_GUARD_UNITY 32768
-#define OPENUI_ACDB_PROP "persist.vendor.openui.audio_acdb"
+#define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
 
 static int32_t spk_guard_q15 = 2067; /* 24 dB, until spk_guard_init() */
 static int32_t spk_guard_db = SPK_GUARD_DEFAULT_DB;
 static int openui_acdb = -1; /* not read yet */
 
 /*
- * Whether the calibration of the ADSP was asked for. Read once: the guard
- * and platform_init() must see the same answer. First called from
- * adev_open(), before any other thread of the HAL exists.
+ * Whether the calibration of the ADSP was asked for in this boot. Read
+ * once: the guard and platform_init() must see the same answer. First
+ * called from adev_open(), before any other thread of the HAL exists.
+ * A boot whose init did not write the copy has no calibration in any of
+ * its HAL processes: missing means no.
  */
 bool openui_acdb_requested(void)
 {
