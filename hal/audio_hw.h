@@ -393,6 +393,13 @@ struct stream_out {
     int openui_start_holdoff_ms;
     int64_t openui_start_holdoff_until_ns;
     bool openui_start_holdoff_said;
+    /* OpenUI (h4-4v1): the speaker guard of this stream, worked out from
+     * the kernel cap on AMPGAIN every time it leaves standby
+     * (spk_guard_refresh() in out_write()). Under out->lock. */
+    int32_t openui_guard_db;
+    int32_t openui_guard_q15;
+    int openui_guard_cap_state;
+    int openui_guard_cap_val;
     /* Array of supported channel mask configurations. +1 so that the last entry is always 0 */
     audio_channel_mask_t supported_channel_masks[MAX_SUPPORTED_CHANNEL_MASKS + 1];
     audio_format_t supported_formats[MAX_SUPPORTED_FORMATS+1];
