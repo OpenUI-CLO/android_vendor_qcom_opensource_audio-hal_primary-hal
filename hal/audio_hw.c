@@ -5973,31 +5973,36 @@ static void spk_guard_dump(int fd, const char *prefix)
             spk_guard_cut_str(cut, sizeof(cut)));
 }
 
+/* Formats spk_guard_apply() can scale; keep in step with its switch. */
+static bool spk_guard_scalable(audio_format_t format)
+{
+    switch (format) {
+    case AUDIO_FORMAT_PCM_16_BIT:
+    case AUDIO_FORMAT_PCM_32_BIT:
+    case AUDIO_FORMAT_PCM_8_24_BIT:
+    case AUDIO_FORMAT_PCM_24_BIT_PACKED:
+    case AUDIO_FORMAT_PCM_FLOAT:
+    case AUDIO_FORMAT_PCM_8_BIT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /*
  * One line per stream that leaves standby: what spk_guard_apply() does to
- * the buffers of this stream from here on. Keep the switch in step with it.
+ * the buffers of this stream from here on.
  */
 static void spk_guard_log_start(const struct stream_out *out)
 {
     const char *what;
 
-    if (!spk_guard_active()) {
+    if (!spk_guard_scalable(out->format))
+        what = "format cannot be scaled, silenced";
+    else if (!spk_guard_active())
         what = "not attenuated";
-    } else {
-        switch (out->format) {
-        case AUDIO_FORMAT_PCM_16_BIT:
-        case AUDIO_FORMAT_PCM_32_BIT:
-        case AUDIO_FORMAT_PCM_8_24_BIT:
-        case AUDIO_FORMAT_PCM_24_BIT_PACKED:
-        case AUDIO_FORMAT_PCM_FLOAT:
-        case AUDIO_FORMAT_PCM_8_BIT:
-            what = "samples attenuated";
-            break;
-        default:
-            what = "format cannot be scaled, silenced";
-            break;
-        }
-    }
+    else
+        what = "samples attenuated";
     char cut[PROPERTY_VALUE_MAX + 16];
     ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x) acdb(%s)%s",
           spk_guard_db, spk_guard_q15, SPK_GUARD_UNITY, what,
@@ -6084,7 +6089,17 @@ static void spk_guard_apply(audio_format_t format, void *buffer, size_t bytes)
     const int32_t g = spk_guard_q15;
     size_t i, n;
 
-    if (g >= SPK_GUARD_UNITY || buffer == NULL)
+    if (buffer == NULL)
+        return;
+    /*
+     * A format that cannot be scaled is silenced whatever the gain, also
+     * at unity: what decides it is the format, not the figure (h4-4v1).
+     */
+    if (!spk_guard_scalable(format)) {
+        memset(buffer, 0, bytes);
+        return;
+    }
+    if (g >= SPK_GUARD_UNITY)
         return;
 
     switch (format) {
