@@ -5803,7 +5803,8 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *    what lets full scale through;
  *  - a buffer in a format that cannot be scaled is replaced by silence;
  *  - streams whose samples never pass through out_write() (compress offload
- *    and MMAP) and encoded formats are refused in adev_open_output_stream().
+ *    and MMAP) and encoded formats are refused in adev_open_output_stream(),
+ *    always, not only while the guard attenuates (h4-4v1).
  * Paths that stay inside the ADSP (voice call, FM, loopback) are not seen
  * here: they are closed in the mixer paths of the device.
  *
@@ -8149,12 +8150,16 @@ int adev_open_output_stream(struct audio_hw_device *dev,
 
     /*
      * OpenUI speaker guard: the samples of these streams would not pass
-     * through out_write(), so they cannot be attenuated there.
+     * through out_write(), so they cannot be attenuated there. Refused
+     * always, whatever the guard is at and whatever the device: the kernel
+     * cap on AMPGAIN reaches them too, but nothing here would see or log
+     * them, a stream opened while the guard is low would outlive a guard
+     * that goes back up, and its routing can move to the speaker later.
+     * Until the speaker has its protection (h4-3f).
      */
-    if (spk_guard_active() &&
-        ((flags & (AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_MMAP_NOIRQ)) ||
-         (config->format != AUDIO_FORMAT_DEFAULT && !audio_is_linear_pcm(config->format)))) {
-        ALOGE("%s: refused by the speaker guard: flags(%#x) format(%#x)",
+    if ((flags & (AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_MMAP_NOIRQ)) ||
+        (config->format != AUDIO_FORMAT_DEFAULT && !audio_is_linear_pcm(config->format))) {
+        ALOGE("%s: refused by the speaker guard while the speaker has no protection (h4-3f): flags(%#x) format(%#x)",
               __func__, flags, config->format);
         return -EINVAL;
     }
