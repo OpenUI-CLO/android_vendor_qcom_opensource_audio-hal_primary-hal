@@ -6039,18 +6039,21 @@ static const char *spk_guard_cap_str(char *buf, size_t len, int state, int val)
 /*
  * Reads the cap now and works out the figure from it. Leaves it as the
  * last one in force (for the device dump and for streams opened later)
- * and says once in the log when what is read changes.
+ * and says once in the log when what is read changes. The file is read
+ * under spk_guard_lock, so that two streams starting at once leave the
+ * globals with the later read, not with whichever finished last.
  */
 static void spk_guard_take(int32_t *db, int32_t *q15, int *cap_state, int *cap_val)
 {
-    int val, err;
-    const int state = spk_guard_read_cap(&val, &err);
-    const int32_t d = spk_guard_effective_db(state);
-    const int32_t g = spk_guard_gain(d);
+    int val, err, state;
+    int32_t d, g;
     bool changed;
     char capb[40];
 
     pthread_mutex_lock(&spk_guard_lock);
+    state = spk_guard_read_cap(&val, &err);
+    d = spk_guard_effective_db(state);
+    g = spk_guard_gain(d);
     changed = state != spk_guard_cap_state || val != spk_guard_cap_val;
     spk_guard_cap_state = state;
     spk_guard_cap_val = val;
