@@ -6103,6 +6103,23 @@ static void spk_guard_init(void)
           spk_guard_cap_str(capb, sizeof(capb), state, val), req);
 }
 
+/*
+ * The sound card is open (platform_init() found it), so the TFA9874 codec
+ * and its module are registered: read the kernel cap again. At
+ * spk_guard_init() time, early in adev_open(), the module is usually not
+ * loaded yet and the cap reads as BAD ("unread"); without this, the device
+ * dump and the streams opened before their first start would keep that
+ * fail safe figure until something plays (h4-4v1b). Each stream still
+ * reads the cap again when it leaves standby.
+ */
+static void spk_guard_card_ready(void)
+{
+    int32_t db, q15;
+    int state, val;
+
+    spk_guard_take(&db, &q15, &state, &val);
+}
+
 /* A new output stream shows the last figure in force until it starts. */
 static void spk_guard_stream_init(struct stream_out *out)
 {
@@ -11222,6 +11239,8 @@ static int adev_open(const hw_module_t *module, const char *name,
         ret = -EINVAL;
         goto adev_open_err;
     }
+    /* OpenUI speaker guard: the card is up now, read the kernel cap (h4-4v1b) */
+    spk_guard_card_ready();
 
     adev->extspk = audio_extn_extspk_init(adev);
     if (audio_extn_qap_is_enabled()) {
