@@ -5795,7 +5795,8 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *
  * persist.vendor.openui.spk_guard_db is the attenuation in dB asked for,
  * 0..60, read once when the device is opened. Missing or out of range means
- * 24. The gain is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which
+ * 0 (h5a; 24 before), which only counts with the kernel cap read at 11 or
+ * less: without it the floor of 24 dB below still applies. The gain is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which
  * is -24.002 dB, so a full scale sample (32767) leaves as 2066, -24.006
  * dBFS. Rounding is always towards zero, never above the figure. 0 dB is
  * 32768, unity: the samples leave as they came.
@@ -5874,7 +5875,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * property only counts after a reboot.
  */
 #define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
-#define SPK_GUARD_DEFAULT_DB 24
+#define SPK_GUARD_DEFAULT_DB 0 /* h5a: ACDB off, with the kernel cap read */
 #define SPK_GUARD_ACDB_PROP "persist.vendor.openui.spk_guard_acdb_db"
 #define SPK_GUARD_ACDB_DEFAULT_DB 60
 #define SPK_GUARD_MAX_DB 60
