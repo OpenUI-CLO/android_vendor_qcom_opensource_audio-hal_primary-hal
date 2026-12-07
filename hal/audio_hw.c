@@ -5795,8 +5795,8 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *
  * persist.vendor.openui.spk_guard_db is the attenuation in dB asked for,
  * 0..60, read once when the device is opened. Missing or out of range means
- * 0 (h5a; 24 before), which only counts with the kernel cap read at 11 or
- * less: without it the floor of 24 dB below still applies. The gain is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which
+ * 0 (h5a; 24 before), which only counts with the kernel cap read at 22 or
+ * less (11 or less before h5b): without it the floor of 24 dB below still applies. The gain is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which
  * is -24.002 dB, so a full scale sample (32767) leaves as 2066, -24.006
  * dBFS. Rounding is always towards zero, never above the figure. 0 dB is
  * 32768, unity: the samples leave as they came.
@@ -5807,16 +5807,16 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * standby, out_write() reads it again, before the first buffer of that
  * start is scaled, and sets the gain of that stream from it
  * (spk_guard_refresh()):
- *  - read, a plain decimal number, and 11 or less: the figure asked for,
- *    down to 0 dB (v1a);
- *  - unreadable, not a plain number, or above 11 (255 included): fail
+ *  - read, a plain decimal number, and SPK_GUARD_CAP_MAX (22) or less: the
+ *    figure asked for, down to 0 dB (v1a; the limit was 11 until v1c);
+ *  - unreadable, not a plain number, or above 22 (255 included): fail
  *    safe, 60 dB with the ACDB asked for (below), and never less than 24
  *    dB without it.
  * Only the figure asked for is read once. A cap that rises, or a module
  * that is gone, counts from the next start of each stream; a running
  * stream keeps the gain it started with. The start line, the dump of each
  * stream and the dump of the device end in " ampgain_cap(N)" (read, N <=
- * 11), " ampgain_cap(N,over)" (read, above 11) or " ampgain_cap(unread)",
+ * 22), " ampgain_cap(N,over)" (read, above 22) or " ampgain_cap(unread)",
  * and the dumps then add " requested(N)". A stream that has not started
  * yet shows the last figure in force. A change of what is read is logged
  * once ("speaker guard: kernel cap ...").
@@ -5858,7 +5858,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * forgot this property comes up at 60 dB, not at the lowest step. Lower
  * figures are explicit setprops, one step at a time as the level is checked
  * by ear (docs/volumen-altavoz.md, Tramo 0 and 1). Without the kernel cap
- * read at 11 or less the guard is 60 dB here, whatever was asked for. Every
+ * read at 22 or less the guard is 60 dB here, whatever was asked for. Every
  * line above carries "acdb(on)" or "acdb(off)": what was asked for, not
  * whether the loader managed to start.
  *
@@ -5882,14 +5882,26 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 #define SPK_GUARD_FLOOR_DB 24 /* the least without the kernel cap read, ACDB off */
 #define SPK_GUARD_UNITY 32768
 #define SPK_GUARD_CAP_PATH "/sys/module/snd_soc_tfa98xx/parameters/ampgain_cap"
-#define SPK_GUARD_CAP_MAX 11
+/*
+ * The highest kernel cap under which the figure asked for counts (v1c,
+ * h5b; 11 before). Measured on tucana (docs/volumen-altavoz.md, "Ley de
+ * AMPGAIN medida" and "Techo medido", 07/08-12-2026): the gain follows
+ * 20*log10(N/11) within 0.2 dB, so 22 is +6 dB over 11; with 22 and a full
+ * scale sine there is no electrical clipping (CLIPS 0, VDDP 4.6 V, the
+ * rail is not reached until +12 dB) and the speaker itself compresses
+ * 0.5 dB with H3 at -31 dB. Boost off (DCA 0) whatever the cap, without
+ * the ACDB. Anything above 22 has not been chosen for daily use and keeps
+ * the fail safe. The kernel default stays 11; 22 comes from
+ * /vendor/lib/modules/modules.options.
+ */
+#define SPK_GUARD_CAP_MAX 22
 #define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
 
 /* What spk_guard_read_cap() found */
-#define SPK_GUARD_CAP_OK 1      /* read, 11 or less */
+#define SPK_GUARD_CAP_OK 1      /* read, SPK_GUARD_CAP_MAX or less */
 #define SPK_GUARD_CAP_UNREAD 0  /* not read yet */
 #define SPK_GUARD_CAP_BAD (-1)  /* could not be read, or not a plain number */
-#define SPK_GUARD_CAP_OVER (-2) /* read, above 11 */
+#define SPK_GUARD_CAP_OVER (-2) /* read, above SPK_GUARD_CAP_MAX */
 
 /* The figure the property of this mode asks for; set once by spk_guard_init(). */
 static int32_t spk_guard_req_db = SPK_GUARD_ACDB_DEFAULT_DB;
@@ -6013,7 +6025,7 @@ static int spk_guard_read_cap(int *val, int *err)
 
 /*
  * The figure in force for a cap in this state: what was asked for only
- * with the cap read at 11 or less; otherwise 60 dB with the ACDB asked
+ * with the cap read at 22 or less; otherwise 60 dB with the ACDB asked
  * for, and what was asked for but never less than 24 dB without it.
  */
 static int32_t spk_guard_effective_db(int cap_state)
@@ -6185,7 +6197,7 @@ static bool spk_guard_scalable(audio_format_t format)
 /*
  * One line per stream that leaves standby: what spk_guard_apply() does to
  * the buffers of this stream from here on. At unity it says "samples at
- * unity gain" (only reachable with the cap read at 11 or less), never the
+ * unity gain" (only reachable with the cap read at 22 or less), never the
  * "not attenuated" of the guards before h4-4v1, which the test scripts
  * take for a broken guard.
  */
