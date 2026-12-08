@@ -5796,7 +5796,8 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * persist.vendor.openui.spk_guard_db is the attenuation in dB asked for,
  * 0..60, read once when the device is opened. Missing or out of range means
  * 0 (h5a; 24 before), which only counts with the kernel cap read at 22 or
- * less (11 or less before h5b): without it the floor of 24 dB below still applies. The gain is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which
+ * less (11 or less before h5b): without it the floor of 24 dB below still
+ * applies. The gain is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which
  * is -24.002 dB, so a full scale sample (32767) leaves as 2066, -24.006
  * dBFS. Rounding is always towards zero, never above the figure. 0 dB is
  * 32768, unity: the samples leave as they came.
@@ -5808,8 +5809,10 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * start is scaled, and sets the gain of that stream from it
  * (spk_guard_refresh()):
  *  - read, a plain decimal number, and SPK_GUARD_CAP_MAX (22) or less: the
- *    figure asked for, down to 0 dB (v1a; the limit was 11 until v1c);
- *  - unreadable, not a plain number, or above 22 (255 included): fail
+ *    figure asked for, down to 0 dB (v1a; the limit was 11 until v1c).
+ *    With the ACDB asked for the limit stays SPK_GUARD_CAP_MAX_ACDB (11):
+ *    the calibration was only ever tried with the cap at 11;
+ *  - unreadable, not a plain number, or above the limit (255 included): fail
  *    safe, 60 dB with the ACDB asked for (below), and never less than 24
  *    dB without it.
  * Only the figure asked for is read once. A cap that rises, or a module
@@ -5858,7 +5861,9 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * forgot this property comes up at 60 dB, not at the lowest step. Lower
  * figures are explicit setprops, one step at a time as the level is checked
  * by ear (docs/volumen-altavoz.md, Tramo 0 and 1). Without the kernel cap
- * read at 22 or less the guard is 60 dB here, whatever was asked for. Every
+ * read at 11 or less (SPK_GUARD_CAP_MAX_ACDB, not 22: no test has run the
+ * calibration over a cap above 11) the guard is 60 dB here, whatever was
+ * asked for, and the log says " ampgain_cap(22,over)". Every
  * line above carries "acdb(on)" or "acdb(off)": what was asked for, not
  * whether the loader managed to start.
  *
@@ -5895,13 +5900,15 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * /vendor/lib/modules/modules.options.
  */
 #define SPK_GUARD_CAP_MAX 22
+/* The same limit while the ACDB is asked for (v1c): only measured at 11. */
+#define SPK_GUARD_CAP_MAX_ACDB 11
 #define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
 
 /* What spk_guard_read_cap() found */
-#define SPK_GUARD_CAP_OK 1      /* read, SPK_GUARD_CAP_MAX or less */
+#define SPK_GUARD_CAP_OK 1      /* read, within the limit of this mode */
 #define SPK_GUARD_CAP_UNREAD 0  /* not read yet */
 #define SPK_GUARD_CAP_BAD (-1)  /* could not be read, or not a plain number */
-#define SPK_GUARD_CAP_OVER (-2) /* read, above SPK_GUARD_CAP_MAX */
+#define SPK_GUARD_CAP_OVER (-2) /* read, above the limit of this mode */
 
 /* The figure the property of this mode asks for; set once by spk_guard_init(). */
 static int32_t spk_guard_req_db = SPK_GUARD_ACDB_DEFAULT_DB;
@@ -6020,12 +6027,14 @@ static int spk_guard_read_cap(int *val, int *err)
         v = v * 10 + (buf[i] - '0');
     }
     *val = v;
-    return v <= SPK_GUARD_CAP_MAX ? SPK_GUARD_CAP_OK : SPK_GUARD_CAP_OVER;
+    return v <= (openui_acdb_requested() ? SPK_GUARD_CAP_MAX_ACDB : SPK_GUARD_CAP_MAX)
+            ? SPK_GUARD_CAP_OK : SPK_GUARD_CAP_OVER;
 }
 
 /*
  * The figure in force for a cap in this state: what was asked for only
- * with the cap read at 22 or less; otherwise 60 dB with the ACDB asked
+ * with the cap read within the limit (22, or 11 with the ACDB asked for);
+ * otherwise 60 dB with the ACDB asked
  * for, and what was asked for but never less than 24 dB without it.
  */
 static int32_t spk_guard_effective_db(int cap_state)
