@@ -56,6 +56,8 @@
 #include <sys/time.h>
 #include <stdlib.h>
 #include <math.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <dlfcn.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
@@ -4713,6 +4715,9 @@ int out_standby_l(struct audio_stream *stream)
     return 0;
 }
 
+/* OpenUI speaker guard, defined before out_write() */
+static void spk_guard_dump(int fd, const char *prefix, const struct stream_out *out);
+
 static int out_dump(const struct audio_stream *stream, int fd)
 {
     struct stream_out *out = (struct stream_out *)stream;
@@ -4721,6 +4726,7 @@ static int out_dump(const struct audio_stream *stream, int fd)
     // but it isn't necessary for these variables.
     // If we're not in standby, we may be blocked on a write.
     const bool locked = (pthread_mutex_trylock(&out->lock) == 0);
+    spk_guard_dump(fd, "      ", out);
     dprintf(fd, "      Standby: %s\n", out->standby ? "yes" : "no");
     dprintf(fd, "      Frames written: %lld\n", (long long)out->written);
 
@@ -5777,6 +5783,407 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
     return ret;
 }
 
+/*
+ * OpenUI speaker guard (h4-3b).
+ *
+ * tucana plays through a TFA9874 that, for now, runs without the excursion
+ * and temperature protection of the ADSP and has no volume control. Until
+ * that protection exists (h4-3f) the HAL attenuates every PCM buffer it is
+ * given by a fixed amount, here, before it reaches the driver. It does not
+ * depend on the volume of Android, on the audio policy or on any effect:
+ * those all act before out_write().
+ *
+ * persist.vendor.openui.spk_guard_db is the attenuation in dB asked for,
+ * 0..60, read once when the device is opened. Missing or out of range means
+ * 0 (h5a; 24 before), which only counts with the kernel cap read at 31 or
+ * less (22 in h5b, 11 before): without it the floor of 24 dB below still
+ * applies. The gain is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which
+ * is -24.002 dB, so a full scale sample (32767) leaves as 2066, -24.006
+ * dBFS. Rounding is always towards zero, never above the figure. 0 dB is
+ * 32768, unity: the samples leave as they came.
+ *
+ * Kernel cap (h4-4v1). The TFA9874 driver caps AMPGAIN at its module
+ * parameter ampgain_cap (/sys/module/snd_soc_tfa98xx/parameters/ampgain_cap,
+ * 0444, 11 by default, 255 for no cap). Every time an output stream leaves
+ * standby, out_write() reads it again, before the first buffer of that
+ * start is scaled, and sets the gain of that stream from it
+ * (spk_guard_refresh()):
+ *  - read, a plain decimal number, and SPK_GUARD_CAP_MAX (31) or less: the
+ *    figure asked for, down to 0 dB (v1a; the limit was 11 until v1c,
+ *    22 in v1c and 31 from v1d).
+ *  - unreadable, not a plain number, or above the limit (255 included): fail
+ *    safe, never less than 24 dB.
+ * Only the figure asked for is read once. A cap that rises, or a module
+ * that is gone, counts from the next start of each stream; a running
+ * stream keeps the gain it started with. The start line, the dump of each
+ * stream and the dump of the device end in " ampgain_cap(N)" (read, N <=
+ * 31), " ampgain_cap(N,over)" (read, above 31) or " ampgain_cap(unread)",
+ * and the dumps then add " requested(N)". A stream that has not started
+ * yet shows the last figure in force. A change of what is read is logged
+ * once ("speaker guard: kernel cap ...").
+ *
+ * While the guard attenuates:
+ *  - every stream is scaled, whatever its device (headphones too): the
+ *    routing of a stream can change under it and a stale check must not be
+ *    what lets full scale through;
+ *  - a buffer in a format that cannot be scaled is replaced by silence;
+ *  - streams whose samples never pass through out_write() (compress offload
+ *    and MMAP) and encoded formats are refused in adev_open_output_stream(),
+ *    always, not only while the guard attenuates (h4-4v1).
+ * Paths that stay inside the ADSP (voice call, FM, loopback) are not seen
+ * here: they are closed in the mixer paths of the device.
+ *
+ * What is in force is said in four places, and the test scripts read any:
+ *  - in the log when the device is opened. The device is opened once, early
+ *    in the boot, and the main log buffer has rolled over by the time
+ *    anybody looks: on its own this line is not evidence;
+ *  - in the log every time a stream leaves standby (out_write()), with what
+ *    is done to that stream: this one sits next to each playback;
+ *  - in the dump of every output stream, which AudioFlinger prints under
+ *    "Hal stream dump:" in a plain "dumpsys media.audio_flinger";
+ *  - in the dump of the device, which AudioFlinger only asks for with
+ *    "dumpsys media.audio_flinger --hal" (or --all).
+ */
+#define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
+#define SPK_GUARD_DEFAULT_DB 0 /* h5a: with the kernel cap read */
+#define SPK_GUARD_MAX_DB 60
+#define SPK_GUARD_FLOOR_DB 24 /* the least without the kernel cap read */
+#define SPK_GUARD_UNITY 32768
+#define SPK_GUARD_CAP_PATH "/sys/module/snd_soc_tfa98xx/parameters/ampgain_cap"
+/*
+ * The highest kernel cap under which the figure asked for counts (v1d,
+ * h5c; 22 in v1c/h5b, 11 before). Measured on tucana (07/08-12-2026):
+ * the gain follows 20*log10(N/11)
+ * within 0.2 dB, so 31 is +9 dB over 11 (+3 dB over 22); with a full
+ * scale sine there is no electrical clipping up to +12 dB (CLIPS 0, VDDP
+ * 4.6 V, the rail is not reached before) and the speaker itself
+ * compresses 0.86 dB at +9 dB. Music reaches about -9 dBFS RMS after the
+ * volume of Android, the level that ran 15 min with the cap at 22, so only
+ * the cap can raise it; 31 is chosen pending the music test of h5c at that
+ * level. Boost off (DCA 0) whatever the cap. Anything
+ * above 31 keeps the fail safe. The kernel default stays 11; 31 comes
+ * from /vendor/lib/modules/modules.options.
+ */
+#define SPK_GUARD_CAP_MAX 31
+
+/* What spk_guard_read_cap() found */
+#define SPK_GUARD_CAP_OK 1      /* read, within the limit */
+#define SPK_GUARD_CAP_UNREAD 0  /* not read yet */
+#define SPK_GUARD_CAP_BAD (-1)  /* could not be read, or not a plain number */
+#define SPK_GUARD_CAP_OVER (-2) /* read, above the limit */
+
+/* The figure the property asks for; set once by spk_guard_init(). */
+static int32_t spk_guard_req_db = SPK_GUARD_MAX_DB;
+/* The last figure in force and the cap it came from, under spk_guard_lock. */
+static pthread_mutex_t spk_guard_lock = PTHREAD_MUTEX_INITIALIZER;
+static int32_t spk_guard_q15 = 32; /* 60 dB, until spk_guard_init() */
+static int32_t spk_guard_db = SPK_GUARD_MAX_DB;
+static int spk_guard_cap_state = SPK_GUARD_CAP_UNREAD;
+static int spk_guard_cap_val = -1;
+
+/* floor(32768 * 10^(-dB/20)), at most unity */
+static int32_t spk_guard_gain(int32_t db)
+{
+    int32_t q15 = (int32_t)((double)SPK_GUARD_UNITY * pow(10.0, -(double)db / 20.0));
+
+    return q15 > SPK_GUARD_UNITY ? SPK_GUARD_UNITY : q15;
+}
+
+/*
+ * Reads the kernel cap on AMPGAIN. Only a plain decimal number of 1 to 3
+ * digits, with or without its newline, counts; anything else is BAD.
+ * *val is the number read, or -1; *err the errno of a failed open or read.
+ */
+static int spk_guard_read_cap(int *val, int *err)
+{
+    char buf[16];
+    ssize_t n;
+    int fd, i, v = 0;
+
+    *val = -1;
+    *err = 0;
+    fd = open(SPK_GUARD_CAP_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        *err = errno;
+        return SPK_GUARD_CAP_BAD;
+    }
+    do {
+        n = read(fd, buf, sizeof(buf) - 1);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0)
+        *err = errno;
+    close(fd);
+    if (n <= 0)
+        return SPK_GUARD_CAP_BAD;
+    if (buf[n - 1] == '\n')
+        n--;
+    if (n < 1 || n > 3)
+        return SPK_GUARD_CAP_BAD;
+    for (i = 0; i < n; i++) {
+        if (buf[i] < '0' || buf[i] > '9')
+            return SPK_GUARD_CAP_BAD;
+        v = v * 10 + (buf[i] - '0');
+    }
+    *val = v;
+    return v <= SPK_GUARD_CAP_MAX ? SPK_GUARD_CAP_OK : SPK_GUARD_CAP_OVER;
+}
+
+/*
+ * The figure in force for a cap in this state: what was asked for only
+ * with the cap read within the limit (31); otherwise what was asked for but
+ * never less than 24 dB.
+ */
+static int32_t spk_guard_effective_db(int cap_state)
+{
+    if (cap_state == SPK_GUARD_CAP_OK)
+        return spk_guard_req_db;
+    return spk_guard_req_db > SPK_GUARD_FLOOR_DB ? spk_guard_req_db : SPK_GUARD_FLOOR_DB;
+}
+
+/* " ampgain_cap(11)", " ampgain_cap(255,over)" or " ampgain_cap(unread)" */
+static const char *spk_guard_cap_str(char *buf, size_t len, int state, int val)
+{
+    if (state == SPK_GUARD_CAP_OK)
+        snprintf(buf, len, " ampgain_cap(%d)", val);
+    else if (state == SPK_GUARD_CAP_OVER)
+        snprintf(buf, len, " ampgain_cap(%d,over)", val);
+    else
+        snprintf(buf, len, " ampgain_cap(unread)");
+    return buf;
+}
+
+/*
+ * Reads the cap now and works out the figure from it. Leaves it as the
+ * last one in force (for the device dump and for streams opened later)
+ * and says once in the log when what is read changes. The file is read
+ * under spk_guard_lock, so that two streams starting at once leave the
+ * globals with the later read, not with whichever finished last.
+ */
+static void spk_guard_take(int32_t *db, int32_t *q15, int *cap_state, int *cap_val)
+{
+    int val, err, state;
+    int32_t d, g;
+    bool changed;
+    char capb[40];
+
+    pthread_mutex_lock(&spk_guard_lock);
+    state = spk_guard_read_cap(&val, &err);
+    d = spk_guard_effective_db(state);
+    g = spk_guard_gain(d);
+    changed = state != spk_guard_cap_state || val != spk_guard_cap_val;
+    spk_guard_cap_state = state;
+    spk_guard_cap_val = val;
+    spk_guard_db = d;
+    spk_guard_q15 = g;
+    pthread_mutex_unlock(&spk_guard_lock);
+
+    if (changed) {
+        spk_guard_cap_str(capb, sizeof(capb), state, val);
+        if (state == SPK_GUARD_CAP_OK)
+            ALOGI("speaker guard: kernel cap read:%s, %d dB (gain %d/%d), as requested(%d)",
+                  capb, d, g, SPK_GUARD_UNITY, spk_guard_req_db);
+        else
+            ALOGW("speaker guard: kernel cap not usable (%s, errno %d):%s, fail safe %d dB (gain %d/%d), requested(%d)",
+                  SPK_GUARD_CAP_PATH, err, capb, d, g, SPK_GUARD_UNITY, spk_guard_req_db);
+    }
+    *db = d;
+    *q15 = g;
+    *cap_state = state;
+    *cap_val = val;
+}
+
+static void spk_guard_init(void)
+{
+    int32_t req = property_get_int32(SPK_GUARD_PROP, SPK_GUARD_DEFAULT_DB);
+    int32_t db, q15;
+    int state, val;
+
+    if (req < 0 || req > SPK_GUARD_MAX_DB) {
+        ALOGE("%s: %s=%d is not 0..%d, using %d dB", __func__, SPK_GUARD_PROP,
+              req, SPK_GUARD_MAX_DB, SPK_GUARD_DEFAULT_DB);
+        req = SPK_GUARD_DEFAULT_DB;
+    }
+    spk_guard_req_db = req;
+    /* The module may not be loaded yet: then this is the fail safe, and
+     * each stream reads the cap again when it starts. */
+    spk_guard_take(&db, &q15, &state, &val);
+
+    char capb[40];
+    ALOGI("%s: speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)%s requested(%d)",
+          __func__, db, q15, SPK_GUARD_UNITY,
+          spk_guard_cap_str(capb, sizeof(capb), state, val), req);
+}
+
+/*
+ * The sound card is open (platform_init() found it), so the TFA9874 codec
+ * and its module are registered: read the kernel cap again. At
+ * spk_guard_init() time, early in adev_open(), the module is usually not
+ * loaded yet and the cap reads as BAD ("unread"); without this, the device
+ * dump and the streams opened before their first start would keep that
+ * fail safe figure until something plays (h4-4v1b). Each stream still
+ * reads the cap again when it leaves standby.
+ */
+static void spk_guard_card_ready(void)
+{
+    int32_t db, q15;
+    int state, val;
+
+    spk_guard_take(&db, &q15, &state, &val);
+}
+
+/* A new output stream shows the last figure in force until it starts. */
+static void spk_guard_stream_init(struct stream_out *out)
+{
+    pthread_mutex_lock(&spk_guard_lock);
+    out->openui_guard_db = spk_guard_db;
+    out->openui_guard_q15 = spk_guard_q15;
+    out->openui_guard_cap_state = spk_guard_cap_state;
+    out->openui_guard_cap_val = spk_guard_cap_val;
+    pthread_mutex_unlock(&spk_guard_lock);
+}
+
+/* out->lock held, out in standby: the gain of this start. */
+static void spk_guard_refresh(struct stream_out *out)
+{
+    spk_guard_take(&out->openui_guard_db, &out->openui_guard_q15,
+                   &out->openui_guard_cap_state, &out->openui_guard_cap_val);
+}
+
+/* With out: what that stream uses. Without: the last figure in force. */
+static void spk_guard_dump(int fd, const char *prefix, const struct stream_out *out)
+{
+    int32_t db, q15;
+    int state, val;
+    char capb[40];
+
+    if (out != NULL) {
+        db = out->openui_guard_db;
+        q15 = out->openui_guard_q15;
+        state = out->openui_guard_cap_state;
+        val = out->openui_guard_cap_val;
+    } else {
+        pthread_mutex_lock(&spk_guard_lock);
+        db = spk_guard_db;
+        q15 = spk_guard_q15;
+        state = spk_guard_cap_state;
+        val = spk_guard_cap_val;
+        pthread_mutex_unlock(&spk_guard_lock);
+    }
+    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)%s requested(%d)\n",
+            prefix, db, q15, SPK_GUARD_UNITY,
+              spk_guard_cap_str(capb, sizeof(capb), state, val), spk_guard_req_db);
+}
+
+/* Formats spk_guard_apply() can scale; keep in step with its switch. */
+static bool spk_guard_scalable(audio_format_t format)
+{
+    switch (format) {
+    case AUDIO_FORMAT_PCM_16_BIT:
+    case AUDIO_FORMAT_PCM_32_BIT:
+    case AUDIO_FORMAT_PCM_8_24_BIT:
+    case AUDIO_FORMAT_PCM_24_BIT_PACKED:
+    case AUDIO_FORMAT_PCM_FLOAT:
+    case AUDIO_FORMAT_PCM_8_BIT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/*
+ * One line per stream that leaves standby: what spk_guard_apply() does to
+ * the buffers of this stream from here on. At unity it says "samples at
+ * unity gain" (only reachable with the cap read at 31 or less), never the
+ * "not attenuated" of the guards before h4-4v1, which the test scripts
+ * take for a broken guard.
+ */
+static void spk_guard_log_start(const struct stream_out *out)
+{
+    const char *what;
+
+    if (!spk_guard_scalable(out->format))
+        what = "format cannot be scaled, silenced";
+    else if (out->openui_guard_q15 >= SPK_GUARD_UNITY)
+        what = "samples at unity gain";
+    else
+        what = "samples attenuated";
+    char capb[40];
+    ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x)%s",
+          out->openui_guard_db, out->openui_guard_q15, SPK_GUARD_UNITY, what,
+          out->usecase, use_case_table[out->usecase], out->format,
+          spk_guard_cap_str(capb, sizeof(capb), out->openui_guard_cap_state,
+                            out->openui_guard_cap_val));
+}
+
+static void spk_guard_apply(int32_t g, audio_format_t format, void *buffer, size_t bytes)
+{
+    size_t i, n;
+
+    if (buffer == NULL)
+        return;
+    /*
+     * A format that cannot be scaled is silenced whatever the gain, also
+     * at unity: what decides it is the format, not the figure (h4-4v1).
+     */
+    if (!spk_guard_scalable(format)) {
+        memset(buffer, 0, bytes);
+        return;
+    }
+    if (g >= SPK_GUARD_UNITY)
+        return;
+
+    switch (format) {
+    case AUDIO_FORMAT_PCM_16_BIT: {
+        int16_t *p = (int16_t *)buffer;
+        n = bytes / sizeof(int16_t);
+        for (i = 0; i < n; i++)
+            p[i] = (int16_t)(((int32_t)p[i] * g) / SPK_GUARD_UNITY);
+        break;
+    }
+    case AUDIO_FORMAT_PCM_32_BIT:
+    case AUDIO_FORMAT_PCM_8_24_BIT: {
+        int32_t *p = (int32_t *)buffer;
+        n = bytes / sizeof(int32_t);
+        for (i = 0; i < n; i++)
+            p[i] = (int32_t)(((int64_t)p[i] * g) / SPK_GUARD_UNITY);
+        break;
+    }
+    case AUDIO_FORMAT_PCM_24_BIT_PACKED: {
+        uint8_t *p = (uint8_t *)buffer;
+        n = bytes / 3;
+        for (i = 0; i < n; i++, p += 3) {
+            /* little endian, sign in the third byte */
+            int32_t v = (int32_t)p[0] | ((int32_t)p[1] << 8) |
+                        ((int32_t)(int8_t)p[2] * 65536);
+            v = (int32_t)(((int64_t)v * g) / SPK_GUARD_UNITY);
+            p[0] = (uint8_t)(v & 0xff);
+            p[1] = (uint8_t)((v >> 8) & 0xff);
+            p[2] = (uint8_t)((v >> 16) & 0xff);
+        }
+        break;
+    }
+    case AUDIO_FORMAT_PCM_FLOAT: {
+        float *p = (float *)buffer;
+        const float fg = (float)g / (float)SPK_GUARD_UNITY;
+        n = bytes / sizeof(float);
+        for (i = 0; i < n; i++)
+            p[i] *= fg;
+        break;
+    }
+    case AUDIO_FORMAT_PCM_8_BIT: {
+        uint8_t *p = (uint8_t *)buffer;
+        for (i = 0; i < bytes; i++)
+            p[i] = (uint8_t)(128 + (((int32_t)p[i] - 128) * g) / SPK_GUARD_UNITY);
+        break;
+    }
+    default:
+        /* not something that can be scaled: silence rather than full scale */
+        memset(buffer, 0, bytes);
+        break;
+    }
+}
+
+
 #ifdef NO_AUDIO_OUT
 static ssize_t out_write_for_no_output(struct audio_stream_out *stream,
                                        const void *buffer __unused, size_t bytes)
@@ -5809,6 +6216,18 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
 
     ATRACE_BEGIN("out_write");
     lock_output_stream(out);
+
+    /*
+     * OpenUI speaker guard: first thing, so that no path below (pcm, mmap
+     * write, format conversion, haptics, PCM over a compress device) sees
+     * the samples at their original level. Same in-place write on the
+     * caller's buffer as the "muted" case further down. A stream about to
+     * leave standby reads the kernel cap again first (h4-4v1): its first
+     * buffer already goes out with the gain of this start.
+     */
+    if (out->standby)
+        spk_guard_refresh(out);
+    spk_guard_apply(out->openui_guard_q15, out->format, (void *)buffer, bytes);
 
     if (CARD_STATUS_OFFLINE == out->card_status) {
 
@@ -5918,6 +6337,7 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         }
         out->started = 1;
         out->last_fifo_valid = false; // we're coming out of standby, last_fifo isn't valid.
+        spk_guard_log_start(out);
 
         if ((last_known_cal_step != -1) && (adev->platform != NULL)) {
             ALOGD("%s: retry previous failed cal level set", __func__);
@@ -7769,6 +8189,22 @@ int adev_open_output_stream(struct audio_hw_device *dev,
 
     *stream_out = NULL;
 
+    /*
+     * OpenUI speaker guard: the samples of these streams would not pass
+     * through out_write(), so they cannot be attenuated there. Refused
+     * always, whatever the guard is at and whatever the device: the kernel
+     * cap on AMPGAIN reaches them too, but nothing here would see or log
+     * them, a stream opened while the guard is low would outlive a guard
+     * that goes back up, and its routing can move to the speaker later.
+     * Until the speaker has its protection (h4-3f).
+     */
+    if ((flags & (AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_MMAP_NOIRQ)) ||
+        (config->format != AUDIO_FORMAT_DEFAULT && !audio_is_linear_pcm(config->format))) {
+        ALOGE("%s: refused by the speaker guard while the speaker has no protection (h4-3f): flags(%#x) format(%#x)",
+              __func__, flags, config->format);
+        return -EINVAL;
+    }
+
     pthread_mutex_lock(&adev->lock);
     if (out_get_stream(adev, handle) != NULL) {
         ALOGW("%s, output stream already opened", __func__);
@@ -7788,6 +8224,7 @@ int adev_open_output_stream(struct audio_hw_device *dev,
     if (!out) {
         return -ENOMEM;
     }
+    spk_guard_stream_init(out);
 
     pthread_mutex_init(&out->lock, (const pthread_mutexattr_t *) NULL);
     pthread_mutex_init(&out->pre_lock, (const pthread_mutexattr_t *) NULL);
@@ -10290,8 +10727,9 @@ int adev_set_audio_port_config(struct audio_hw_device *dev,
 }
 
 static int adev_dump(const audio_hw_device_t *device __unused,
-                     int fd __unused)
+                     int fd)
 {
+    spk_guard_dump(fd, "", NULL);
     return 0;
 }
 
@@ -10531,6 +10969,8 @@ static int adev_open(const hw_module_t *module, const char *name,
 
     pthread_mutex_init(&adev->lock, (const pthread_mutexattr_t *) NULL);
 
+    spk_guard_init();
+
     // register audio ext hidl at the earliest
     audio_extn_hidl_init();
 #ifdef DYNAMIC_LOG_ENABLED
@@ -10624,6 +11064,8 @@ static int adev_open(const hw_module_t *module, const char *name,
         ret = -EINVAL;
         goto adev_open_err;
     }
+    /* OpenUI speaker guard: the card is up now, read the kernel cap (h4-4v1b) */
+    spk_guard_card_ready();
 
     adev->extspk = audio_extn_extspk_init(adev);
     if (audio_extn_qap_is_enabled()) {
@@ -10763,8 +11205,12 @@ static int adev_open(const hw_module_t *module, const char *name,
             configured_low_latency_capture_period_size = trial;
         }
     }
-    if ((property_get("vendor.audio_hal.in_period_size", value, NULL) > 0) ||
-        (property_get("audio_hal.in_period_size", value, NULL) > 0)) {
+    /*
+     * OpenUI: the old name without "vendor.", audio_hal.in_period_size, is
+     * not read any more. It is default_prop, which hal_audio_default may not
+     * read: one avc denial on every boot, for a property nobody sets.
+     */
+    if (property_get("vendor.audio_hal.in_period_size", value, NULL) > 0) {
         trial = atoi(value);
         if (period_size_is_plausible_for_low_latency(trial)) {
             configured_low_latency_capture_period_size = trial;
