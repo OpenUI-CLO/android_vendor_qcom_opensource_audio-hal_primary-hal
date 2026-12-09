@@ -5861,7 +5861,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * first test with the calibration: a boot that asks for the calibration and
  * forgot this property comes up at 60 dB, not at the lowest step. Lower
  * figures are explicit setprops, one step at a time as the level is checked
- * by ear (docs/volumen-altavoz.md, Tramo 0 and 1). Without the kernel cap
+ * by ear. Without the kernel cap
  * read at 11 or less (SPK_GUARD_CAP_MAX_ACDB, not 31: no test has run the
  * calibration over a cap above 11) the guard is 60 dB here, whatever was
  * asked for, and the log says " ampgain_cap(31,over)". Every
@@ -5890,9 +5890,8 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 #define SPK_GUARD_CAP_PATH "/sys/module/snd_soc_tfa98xx/parameters/ampgain_cap"
 /*
  * The highest kernel cap under which the figure asked for counts (v1d,
- * h5c; 22 in v1c/h5b, 11 before). Measured on tucana
- * (docs/volumen-altavoz.md, "Ley de AMPGAIN medida", "Techo medido" and
- * "Medidas con h4-nivel", 07/08-12-2026): the gain follows 20*log10(N/11)
+ * h5c; 22 in v1c/h5b, 11 before). Measured on tucana (07/08-12-2026):
+ * the gain follows 20*log10(N/11)
  * within 0.2 dB, so 31 is +9 dB over 11 (+3 dB over 22); with a full
  * scale sine there is no electrical clipping up to +12 dB (CLIPS 0, VDDP
  * 4.6 V, the rail is not reached before) and the speaker itself
