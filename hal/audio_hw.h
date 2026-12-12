@@ -410,6 +410,11 @@ struct stream_out {
     /* Set under adev->lock when the usecase of this stream is moved to a
      * device with another figure; out_write() then restarts the stream. */
     volatile int32_t openui_guard_restart;
+    /* OpenUI: mono downmix for the speaker (spk_mono_apply() in
+     * out_write()). Under out->lock. */
+    bool openui_mono_on;            /* the property, read at every start */
+    bool openui_mono_dev;           /* the speaker alone is the device in use */
+    snd_device_t openui_mono_snd;   /* the snd device that answer came from */
     /* Array of supported channel mask configurations. +1 so that the last entry is always 0 */
     audio_channel_mask_t supported_channel_masks[MAX_SUPPORTED_CHANNEL_MASKS + 1];
     audio_format_t supported_formats[MAX_SUPPORTED_FORMATS+1];
