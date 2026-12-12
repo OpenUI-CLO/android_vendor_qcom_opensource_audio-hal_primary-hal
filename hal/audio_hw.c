@@ -6404,7 +6404,9 @@ static void spk_guard_apply(int32_t g, audio_format_t format, void *buffer, size
  *
  * What is done is said when the stream starts ("speaker mono: stream
  * start: downmix on" or "downmix off (reason)"), when the device changes
- * under a running stream, and in the dump of every output stream.
+ * under a running stream, and in the dump of every output stream that is
+ * running. In standby the dump says "standby" instead: the property and the
+ * device are read again at the next start.
  */
 #define SPK_MONO_PROP "persist.vendor.openui.spk_mono"
 
@@ -6472,20 +6474,19 @@ static void spk_mono_start(struct audio_device *adev, struct stream_out *out)
 /*
  * out->lock held, the stream is running: follow the device, which
  * select_devices() can change on behalf of another stream. Never waits
- * for adev->lock.
+ * for adev->lock. Every stream follows, so that the dump names the device
+ * in use; only a change of the downmix itself is logged.
  */
 static void spk_mono_follow(struct audio_device *adev, struct stream_out *out)
 {
     bool was;
 
-    if (!out->openui_mono_on || !spk_mono_format(out))
-        return;
     if (pthread_mutex_trylock(&adev->lock) != 0)
         return;
-    was = out->openui_mono_dev;
+    was = spk_mono_active(out);
     spk_mono_route(adev, out);
     pthread_mutex_unlock(&adev->lock);
-    if (was != out->openui_mono_dev)
+    if (was != spk_mono_active(out))
         ALOGI("speaker mono: device change: downmix %s: usecase(%d: %s) snd_device(%d: %s)",
               spk_mono_str(out), out->usecase, use_case_table[out->usecase],
               out->openui_mono_snd,
@@ -6494,6 +6495,11 @@ static void spk_mono_follow(struct audio_device *adev, struct stream_out *out)
 
 static void spk_mono_dump(int fd, const char *prefix, const struct stream_out *out)
 {
+    /* What the last run left is not the answer of the next one. */
+    if (out->standby) {
+        dprintf(fd, "%sOpenUI speaker mono: standby (decided at the next start)\n", prefix);
+        return;
+    }
     dprintf(fd, "%sOpenUI speaker mono: downmix %s snd_device(%d: %s)\n",
             prefix, spk_mono_str(out), out->openui_mono_snd,
             platform_get_snd_device_name(out->openui_mono_snd));
