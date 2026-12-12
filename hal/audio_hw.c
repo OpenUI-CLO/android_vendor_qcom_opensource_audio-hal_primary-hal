@@ -4717,6 +4717,7 @@ int out_standby_l(struct audio_stream *stream)
 
 /* OpenUI speaker guard, defined before out_write() */
 static void spk_guard_dump(int fd, const char *prefix, const struct stream_out *out);
+static void spk_mono_dump(int fd, const char *prefix, const struct stream_out *out);
 
 static int out_dump(const struct audio_stream *stream, int fd)
 {
@@ -4727,6 +4728,7 @@ static int out_dump(const struct audio_stream *stream, int fd)
     // If we're not in standby, we may be blocked on a write.
     const bool locked = (pthread_mutex_trylock(&out->lock) == 0);
     spk_guard_dump(fd, "      ", out);
+    spk_mono_dump(fd, "      ", out);
     dprintf(fd, "      Standby: %s\n", out->standby ? "yes" : "no");
     dprintf(fd, "      Frames written: %lld\n", (long long)out->written);
 
@@ -6375,6 +6377,146 @@ static void spk_guard_apply(int32_t g, audio_format_t format, void *buffer, size
     }
 }
 
+/*
+ * OpenUI speaker mono downmix.
+ *
+ * The TFA9874 of tucana plays slot 0 of the two channel PRI_MI2S_RX stream
+ * only: the right channel of a stereo stream never reaches the speaker.
+ * While the speaker alone is the device of a 16 bit stereo PCM stream,
+ * out_write() writes the average of the two channels into both.
+ *
+ *  - The device is the snd device of the usecase (speaker, speaker-reverse
+ *    or speaker-safe), not the devices the stream asked for: it is what
+ *    select_devices() enabled. A combined device (speaker and headphones
+ *    share this buffer, and the headphones stay stereo), the device of a
+ *    call that the stream was moved to, or any voice device is left alone.
+ *    It is read under adev->lock: when the stream starts, and again before
+ *    each buffer if the lock is free. If it is not, the last answer stands
+ *    for that buffer.
+ *  - persist.vendor.openui.spk_mono (true when missing) is read every time
+ *    a stream leaves standby; false leaves the samples as they came.
+ *  - (L + R) / 2 in 32 bits, rounded towards zero: equal channels leave
+ *    unchanged and |result| <= max(|L|, |R|), so no sample rises above what
+ *    the guard let through. That is why it runs after the guard; the level
+ *    is the same in either order, one gain for both channels, within one
+ *    LSB of rounding.
+ *  - Whole frames only: trailing bytes are left as they are.
+ *
+ * What is done is said when the stream starts ("speaker mono: stream
+ * start: downmix on" or "downmix off (reason)"), when the device changes
+ * under a running stream, and in the dump of every output stream.
+ */
+#define SPK_MONO_PROP "persist.vendor.openui.spk_mono"
+
+static bool spk_mono_snd_device(snd_device_t snd_device)
+{
+    return snd_device == SND_DEVICE_OUT_SPEAKER ||
+           snd_device == SND_DEVICE_OUT_SPEAKER_REVERSE ||
+           snd_device == SND_DEVICE_OUT_SPEAKER_SAFE;
+}
+
+/* The only layout spk_mono_apply() knows. */
+static bool spk_mono_format(const struct stream_out *out)
+{
+    return out->format == AUDIO_FORMAT_PCM_16_BIT &&
+           out->channel_mask == AUDIO_CHANNEL_OUT_STEREO;
+}
+
+static bool spk_mono_active(const struct stream_out *out)
+{
+    return out->openui_mono_on && out->openui_mono_dev && spk_mono_format(out);
+}
+
+static const char *spk_mono_str(const struct stream_out *out)
+{
+    if (!out->openui_mono_on)
+        return "off (property)";
+    if (!spk_mono_format(out))
+        return "off (not 16 bit stereo PCM)";
+    if (!out->openui_mono_dev)
+        return "off (not the speaker alone)";
+    return "on";
+}
+
+/* A new output stream: the property as it is now, no device yet. */
+static void spk_mono_stream_init(struct stream_out *out)
+{
+    out->openui_mono_on = property_get_bool(SPK_MONO_PROP, true);
+    out->openui_mono_dev = false;
+    out->openui_mono_snd = SND_DEVICE_NONE;
+}
+
+/* out->lock and adev->lock held. */
+static void spk_mono_route(struct audio_device *adev, struct stream_out *out)
+{
+    const struct audio_usecase *uc = get_usecase_from_list(adev, out->usecase);
+
+    if (uc != NULL && uc->type == PCM_PLAYBACK && uc->stream.out == out)
+        out->openui_mono_snd = uc->out_snd_device;
+    else
+        out->openui_mono_snd = SND_DEVICE_NONE;
+    out->openui_mono_dev = spk_mono_snd_device(out->openui_mono_snd);
+}
+
+/* out->lock and adev->lock held, the stream has just left standby. */
+static void spk_mono_start(struct audio_device *adev, struct stream_out *out)
+{
+    out->openui_mono_on = property_get_bool(SPK_MONO_PROP, true);
+    spk_mono_route(adev, out);
+    ALOGI("speaker mono: stream start: downmix %s: usecase(%d: %s) format(%#x) channel_mask(%#x) snd_device(%d: %s)",
+          spk_mono_str(out), out->usecase, use_case_table[out->usecase],
+          out->format, out->channel_mask, out->openui_mono_snd,
+          platform_get_snd_device_name(out->openui_mono_snd));
+}
+
+/*
+ * out->lock held, the stream is running: follow the device, which
+ * select_devices() can change on behalf of another stream. Never waits
+ * for adev->lock.
+ */
+static void spk_mono_follow(struct audio_device *adev, struct stream_out *out)
+{
+    bool was;
+
+    if (!out->openui_mono_on || !spk_mono_format(out))
+        return;
+    if (pthread_mutex_trylock(&adev->lock) != 0)
+        return;
+    was = out->openui_mono_dev;
+    spk_mono_route(adev, out);
+    pthread_mutex_unlock(&adev->lock);
+    if (was != out->openui_mono_dev)
+        ALOGI("speaker mono: device change: downmix %s: usecase(%d: %s) snd_device(%d: %s)",
+              spk_mono_str(out), out->usecase, use_case_table[out->usecase],
+              out->openui_mono_snd,
+              platform_get_snd_device_name(out->openui_mono_snd));
+}
+
+static void spk_mono_dump(int fd, const char *prefix, const struct stream_out *out)
+{
+    dprintf(fd, "%sOpenUI speaker mono: downmix %s snd_device(%d: %s)\n",
+            prefix, spk_mono_str(out), out->openui_mono_snd,
+            platform_get_snd_device_name(out->openui_mono_snd));
+}
+
+/* 16 bit stereo PCM: the average of each frame into both of its samples. */
+static void spk_mono_apply(void *buffer, size_t bytes)
+{
+    int16_t *p = (int16_t *)buffer;
+    size_t i;
+    const size_t frames = bytes / (2 * sizeof(int16_t));
+
+    if (buffer == NULL)
+        return;
+    for (i = 0; i < frames; i++, p += 2) {
+        /* -65536..65534 before the division, -32768..32767 after */
+        const int32_t m = ((int32_t)p[0] + (int32_t)p[1]) / 2;
+
+        p[0] = (int16_t)m;
+        p[1] = (int16_t)m;
+    }
+}
+
 
 #ifdef NO_AUDIO_OUT
 static ssize_t out_write_for_no_output(struct audio_stream_out *stream,
@@ -6538,6 +6680,7 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         out->started = 1;
         out->last_fifo_valid = false; // we're coming out of standby, last_fifo isn't valid.
         spk_guard_log_start(out);
+        spk_mono_start(adev, out);
 
         if ((last_known_cal_step != -1) && (adev->platform != NULL)) {
             ALOGD("%s: retry previous failed cal level set", __func__);
@@ -6559,6 +6702,14 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         simple_stats_log(
                 &out->start_latency_ms, (systemTime(SYSTEM_TIME_MONOTONIC) - startNs) * 1e-6);
     }
+
+    /*
+     * OpenUI speaker mono downmix: after the guard, and after the start
+     * above, which is what gives the first buffer its device.
+     */
+    spk_mono_follow(adev, out);
+    if (spk_mono_active(out))
+        spk_mono_apply((void *)buffer, bytes);
 
     if (adev->is_channel_status_set == false &&
             compare_device_type(&out->device_list,
@@ -8425,6 +8576,7 @@ int adev_open_output_stream(struct audio_hw_device *dev,
         return -ENOMEM;
     }
     spk_guard_stream_init(out);
+    spk_mono_stream_init(out);
 
     pthread_mutex_init(&out->lock, (const pthread_mutexattr_t *) NULL);
     pthread_mutex_init(&out->pre_lock, (const pthread_mutexattr_t *) NULL);
