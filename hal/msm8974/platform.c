@@ -3783,12 +3783,21 @@ acdb_init_fail:
     if (openui_mixer_acdb && !my_data->is_acdb_initialized) {
         char openui_plain[MIXER_PATH_MAX_LENGTH];
         struct audio_route *openui_ar = NULL;
+        int openui_i;
 
-        snprintf(openui_plain, sizeof(openui_plain), "%s_%s_%s.xml",
-                 MIXER_XML_BASE_STRING, snd_split_handle->snd_card,
-                 snd_split_handle->form_factor);
-        if (audio_extn_utils_resolve_config_file(openui_plain))
-            openui_ar = audio_route_init(adev->snd_card, openui_plain);
+        /* The same names, in the same order, as the usual choice above. */
+        for (openui_i = 0; openui_i < 3 && !openui_ar; openui_i++) {
+            if (openui_i == 0)
+                snprintf(openui_plain, sizeof(openui_plain), "%s_%s_%s.xml",
+                         MIXER_XML_BASE_STRING, snd_split_handle->snd_card,
+                         snd_split_handle->form_factor);
+            else
+                snprintf(openui_plain, sizeof(openui_plain), "%s_%s.xml",
+                         MIXER_XML_BASE_STRING, openui_i == 1 ?
+                         snd_split_handle->variant : snd_split_handle->snd_card);
+            if (audio_extn_utils_resolve_config_file(openui_plain))
+                openui_ar = audio_route_init(adev->snd_card, openui_plain);
+        }
         if (openui_ar) {
             audio_route_free(adev->audio_route);
             adev->audio_route = openui_ar;
