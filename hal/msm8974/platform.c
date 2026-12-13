@@ -36,6 +36,7 @@
 #include <log/log.h>
 #include <cutils/properties.h>
 #include <cutils/str_parms.h>
+#include <cutils/atomic.h>
 #include <audio_hw.h>
 #include <platform_api.h>
 #include <pthread.h>
@@ -2887,6 +2888,61 @@ cleanup:
     return result;
 }
 
+/*
+ * OpenUI (h4-3c2): hand the part of the ACDB asked for in this boot to the
+ * kernel, before the loader is opened. The kernel (techpack/audio,
+ * audio_calibration.c) drops the calibration types that the variant leaves
+ * out at /dev/msm_audio_cal, before any driver or the ADSP sees them, and
+ * keeps the first variant it is given (or "full", if the loader talks to
+ * it first) until the phone reboots. True when the variant is in force;
+ * then, and only then, the loader may be opened. A kernel without the
+ * control is only accepted for "full", the whole ACDB of h4-3c: any other
+ * variant without the kernel that applies it would end in the whole ACDB.
+ */
+#define OPENUI_ACDB_CUT_CTL "OpenUI ACDB Cut"
+
+static bool openui_acdb_cut_apply(struct mixer *mixer)
+{
+    const char *cut = openui_acdb_cut_requested();
+    struct mixer_ctl *ctl = mixer ? mixer_get_ctl_by_name(mixer, OPENUI_ACDB_CUT_CTL) : NULL;
+    const char *now;
+    unsigned int i, n;
+    bool known = false;
+    int ret, idx;
+
+    if (ctl == NULL) {
+        if (!strcmp(cut, "full")) {
+            ALOGW("%s: OpenUI: ACDB cut(full): the kernel has no \"%s\" control: whole ACDB, as in h4-3c",
+                  __func__, OPENUI_ACDB_CUT_CTL);
+            return true;
+        }
+        ALOGE("%s: OpenUI: ACDB cut(%s) NOT set (%d): the kernel has no \"%s\" control: ACDB not initialized",
+              __func__, cut, -ENOENT, OPENUI_ACDB_CUT_CTL);
+        return false;
+    }
+    n = mixer_ctl_get_num_enums(ctl);
+    for (i = 0; i < n; i++) {
+        const char *s = mixer_ctl_get_enum_string(ctl, i);
+        if (s && !strcmp(s, cut))
+            known = true;
+    }
+    if (!known) {
+        ALOGE("%s: OpenUI: ACDB cut(%s) NOT set (%d): not a variant of the kernel: ACDB not initialized",
+              __func__, cut, -EINVAL);
+        return false;
+    }
+    ret = mixer_ctl_set_enum_by_string(ctl, cut);
+    idx = mixer_ctl_get_value(ctl, 0);
+    now = (idx >= 0) ? mixer_ctl_get_enum_string(ctl, (unsigned int)idx) : NULL;
+    if (ret != 0 || now == NULL || strcmp(now, cut)) {
+        ALOGE("%s: OpenUI: ACDB cut(%s) NOT set (%d): the kernel has cut(%s) for this boot: ACDB not initialized",
+              __func__, cut, ret, now ? now : "?");
+        return false;
+    }
+    ALOGI("%s: OpenUI: ACDB cut(%s) set in the kernel", __func__, cut);
+    return true;
+}
+
 #define MAX_PATH             (256)
 #define THERMAL_SYSFS "/sys/class/thermal"
 #define TZ_TYPE "/sys/class/thermal/thermal_zone%d/type"
@@ -3129,6 +3185,14 @@ static void configure_flicker_sensor_input(struct mixer *mixer)
 }
 #endif
 
+/* OpenUI: the mixer paths file platform_init() loaded, for the dump. */
+static char openui_mixer_file[MIXER_PATH_MAX_LENGTH];
+
+const char *openui_mixer_file_name(void)
+{
+    return openui_mixer_file;
+}
+
 void *platform_init(struct audio_device *adev)
 {
     char platform[PROPERTY_VALUE_MAX];
@@ -3138,6 +3202,7 @@ void *platform_init(struct audio_device *adev)
     char *snd_card_name = NULL;
     char mixer_xml_file[MIXER_PATH_MAX_LENGTH]= {0};
     char platform_info_file[MIXER_PATH_MAX_LENGTH]= {0};
+    bool openui_mixer_acdb = false; /* the mixer file of the ACDB boots is in use */
     char ffspEnable[PROPERTY_VALUE_MAX];
     int idx;
     int wsaCount =0;
@@ -3459,10 +3524,31 @@ void *platform_init(struct audio_device *adev)
          * done to preserve backward compatibility but not mandatory as
          * long as the mixer files are named as per above assumption.
         */
-        snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s_%s.xml",
+        /*
+         * OpenUI: a boot that asks for the ACDB takes the file without the
+         * capture gain of ours, <base>_<card>_acdb.xml: the calibration
+         * brings its own. Chosen on what was asked for, before the loader
+         * is opened. Without that file, the usual one. If the ACDB is not
+         * initialised after all, acdb_init_fail goes back to the usual one.
+         */
+        if (openui_acdb_requested()) {
+            char openui_name[MIXER_PATH_MAX_LENGTH];
+
+            snprintf(openui_name, sizeof(openui_name), "%s_%s_acdb.xml",
+                     MIXER_XML_BASE_STRING, snd_split_handle->snd_card);
+            strlcpy(mixer_xml_file, openui_name, sizeof(mixer_xml_file));
+            openui_mixer_acdb = audio_extn_utils_resolve_config_file(mixer_xml_file);
+            if (!openui_mixer_acdb) {
+                ALOGE("OpenUI: ACDB asked for, %s missing: plain mixer file, capture about 18 dB hot",
+                      openui_name);
+                memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
+            }
+        }
+        if (!openui_mixer_acdb)
+            snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s_%s.xml",
                          MIXER_XML_BASE_STRING, snd_split_handle->snd_card,
                          snd_split_handle->form_factor);
-        if (!audio_extn_utils_resolve_config_file(mixer_xml_file)) {
+        if (!openui_mixer_acdb && !audio_extn_utils_resolve_config_file(mixer_xml_file)) {
             memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
             snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s.xml",
                          MIXER_XML_BASE_STRING, snd_split_handle->variant);
@@ -3481,6 +3567,7 @@ void *platform_init(struct audio_device *adev)
         }
 
         ALOGD("%s: Loading mixer file: %s", __func__, mixer_xml_file);
+        strlcpy(openui_mixer_file, mixer_xml_file, sizeof(openui_mixer_file));
         if (audio_extn_read_xml(adev, adev->snd_card, mixer_xml_file,
             get_xml_file_path(MIXER_XML_PATH_AUXPCM_NAME)) == -ENOSYS) {
             adev->audio_route = audio_route_init(adev->snd_card, mixer_xml_file);
@@ -3523,9 +3610,37 @@ void *platform_init(struct audio_device *adev)
     }
 
     my_data->voice_feature_set = VOICE_FEATURE_SET_DEFAULT;
-    my_data->acdb_handle = dlopen(LIB_ACDB_LOADER, RTLD_NOW);
+    /*
+     * OpenUI (h4-3c): the loader of MIUI and its .acdb files are in the
+     * image, but they are only used when persist.vendor.openui.audio_acdb=1
+     * at boot (init copies it to ro.vendor.openui.audio_acdb_boot).
+     * Without it the HAL is where h4-3b left it: no handle, no calibration,
+     * the ADSP on its default topologies. With it, the speaker guard of
+     * audio_hw.c attenuates more (the ADSP then processes after the guard).
+     */
+    bool openui_cut_ok = false;
+    if (openui_acdb_requested()) {
+        /* h4-3c2: the variant first; without it in force, no loader at all. */
+        openui_cut_ok = openui_acdb_cut_apply(adev->mixer);
+        openui_acdb_cut_result(openui_cut_ok);
+        if (openui_cut_ok) {
+            my_data->acdb_handle = dlopen(LIB_ACDB_LOADER, RTLD_NOW);
+            ALOGI("%s: OpenUI: ACDB asked for (ro.vendor.openui.audio_acdb_boot), cut(%s): %s %s",
+                  __func__, openui_acdb_cut_requested(), LIB_ACDB_LOADER,
+                  my_data->acdb_handle ? "loaded" : "NOT loaded");
+        } else {
+            my_data->acdb_handle = NULL;
+            ALOGE("%s: OpenUI: ACDB asked for, cut(%s) not in force: %s not loaded, no calibration",
+                  __func__, openui_acdb_cut_requested(), LIB_ACDB_LOADER);
+        }
+    } else {
+        my_data->acdb_handle = NULL;
+        ALOGI("%s: OpenUI: ACDB not asked for (ro.vendor.openui.audio_acdb_boot): %s not loaded, no calibration",
+              __func__, LIB_ACDB_LOADER);
+    }
     if (my_data->acdb_handle == NULL) {
-        ALOGE("%s: DLOPEN failed for %s", __func__, LIB_ACDB_LOADER);
+        if (openui_acdb_requested() && openui_cut_ok)
+            ALOGE("%s: DLOPEN failed for %s: %s", __func__, LIB_ACDB_LOADER, dlerror());
     } else {
         ALOGV("%s: DLOPEN successful for %s", __func__, LIB_ACDB_LOADER);
         my_data->acdb_deallocate = (acdb_deallocate_t)dlsym(my_data->acdb_handle,
@@ -3659,6 +3774,53 @@ void *platform_init(struct audio_device *adev)
     log_utils_init();
 #endif
 acdb_init_fail:
+    /*
+     * OpenUI: the ACDB file is for boots with the calibration: no capture
+     * gain of ours and the earpiece gain of stock (G_6_DB). Asked for and
+     * not initialised (cut refused, loader not opened or acdb_init failed),
+     * the usual file is loaded instead. No stream exists yet.
+     */
+    if (openui_mixer_acdb && !my_data->is_acdb_initialized) {
+        char openui_plain[MIXER_PATH_MAX_LENGTH];
+        struct audio_route *openui_ar = NULL;
+        int openui_i;
+
+        /* The same names, in the same order, as the usual choice above. */
+        for (openui_i = 0; openui_i < 3 && !openui_ar; openui_i++) {
+            if (openui_i == 0)
+                snprintf(openui_plain, sizeof(openui_plain), "%s_%s_%s.xml",
+                         MIXER_XML_BASE_STRING, snd_split_handle->snd_card,
+                         snd_split_handle->form_factor);
+            else
+                snprintf(openui_plain, sizeof(openui_plain), "%s_%s.xml",
+                         MIXER_XML_BASE_STRING, openui_i == 1 ?
+                         snd_split_handle->variant : snd_split_handle->snd_card);
+            if (audio_extn_utils_resolve_config_file(openui_plain))
+                openui_ar = audio_route_init(adev->snd_card, openui_plain);
+        }
+        if (openui_ar) {
+            audio_route_free(adev->audio_route);
+            adev->audio_route = openui_ar;
+            openui_mixer_acdb = false;
+            strlcpy(openui_mixer_file, openui_plain, sizeof(openui_mixer_file));
+            ALOGE("OpenUI: ACDB asked for but not initialised: mixer file %s instead", openui_plain);
+        } else {
+            ALOGE("OpenUI: ACDB asked for but not initialised and %s not loaded: ACDB mixer file kept, earpiece at the gain of stock without calibration, recordings about 18 dB low",
+                  openui_plain);
+        }
+    }
+    /*
+     * OpenUI: the loader is initialised (or was given up). The entry points
+     * that take or return calibration from outside, or load the files
+     * again, are not kept: see openui_refuse_cal_key(). The ones the HAL
+     * calls on its own (send, voice, gain dependent) stay.
+     */
+    my_data->acdb_set_audio_cal = NULL;
+    my_data->acdb_get_audio_cal = NULL;
+    my_data->acdb_reload = NULL;
+    my_data->acdb_reload_v2 = NULL;
+    my_data->acdb_reload_vocvoltable = NULL;
+    ALOGI("OpenUI: calibration entry points closed: set(off) get(off) reload(off) reload_v2(off) vocvoltable(off)");
 
 
     /*
@@ -5451,6 +5613,14 @@ int platform_send_audio_calibration(void *platform, struct audio_usecase *usecas
             acdb_dev_type = ACDB_DEV_TYPE_OUT;
         else
             acdb_dev_type = ACDB_DEV_TYPE_IN;
+
+        /* OpenUI (h4-3c): one line per calibration handed to the loader. */
+        if (my_data->acdb_send_audio_cal_v4 || my_data->acdb_send_audio_cal_v3 ||
+            my_data->acdb_send_audio_cal)
+            ALOGI("%s: OpenUI: ACDB calibration sent: snd_device(%d: %s) acdb_id(%d) app_type(%d) rate(%d) initialized(%d)",
+                  __func__, new_snd_device[i],
+                  platform_get_snd_device_name(new_snd_device[i]), acdb_dev_id,
+                  app_type, sample_rate, my_data->is_acdb_initialized);
 
         if (my_data->acdb_send_audio_cal_v4) {
             my_data->acdb_send_audio_cal_v4(acdb_dev_id, acdb_dev_type,
@@ -8029,6 +8199,32 @@ static int parse_audiocal_cfg(struct str_parms *parms, acdb_audio_cal_cfg_t *cal
     return ret;
 }
 
+/*
+ * OpenUI: calibration is not taken from, or handed to, the clients of the
+ * audio service. What the ADSP runs after the speaker guard comes from the
+ * .acdb files of the image alone: "cal_data" would let any caller of
+ * setParameters push its own, "reload_acdb" load files from a path of its
+ * choice and "volume_boost" swap the voice volume table. The keys are
+ * dropped before anything reads them, and platform_init() forgets the entry
+ * points of the loader they would have reached.
+ */
+static volatile int32_t openui_cal_refused;
+
+int openui_cal_refused_count(void)
+{
+    return android_atomic_acquire_load(&openui_cal_refused);
+}
+
+static bool openui_refuse_cal_key(struct str_parms *parms, const char *key)
+{
+    if (parms == NULL || !str_parms_has_key(parms, key))
+        return false;
+    ALOGE("OpenUI: calibration through setParameters refused: key(%s)", key);
+    str_parms_del(parms, key);
+    android_atomic_inc(&openui_cal_refused);
+    return true;
+}
+
 static void set_audiocal(void *platform, struct str_parms *parms, char *value, int len) {
     struct platform_data *my_data = (struct platform_data *)platform;
     struct stream_out out;
@@ -8298,11 +8494,17 @@ int platform_set_parameters(void *platform, struct str_parms *parms)
     char *value=NULL;
     int len;
     int ret = 0, err;
-    char *kv_pairs = str_parms_to_str(parms);
+    char *kv_pairs = NULL;
     struct listnode *node;
     struct meta_key_list *key_info;
     int key = 0;
 
+    /* OpenUI: first thing, whoever the caller is. */
+    openui_refuse_cal_key(parms, AUDIO_PARAMETER_KEY_AUD_CALDATA);
+    openui_refuse_cal_key(parms, AUDIO_PARAMETER_KEY_RELOAD_ACDB);
+    openui_refuse_cal_key(parms, AUDIO_PARAMETER_KEY_VOLUME_BOOST);
+
+    kv_pairs = str_parms_to_str(parms);
     if(kv_pairs == NULL) {
         ret = -ENOMEM;
         ALOGE("[%s] key-value pair is NULL",__func__);
@@ -8644,6 +8846,12 @@ static void get_audiocal(void *platform, void *keys, void *pReply) {
 
     // init cal
     memset(&cal, 0, sizeof(acdb_audio_cal_cfg_t));
+
+    /* OpenUI: no calibration is read back either; answered as a failure. */
+    if (openui_refuse_cal_key(query, AUDIO_PARAMETER_KEY_AUD_CALDATA)) {
+        ret = -EPERM;
+        goto done_key_audcal;
+    }
 
     err = str_parms_get_str(query, AUDIO_PARAMETER_KEY_AUD_CALDATA, value, sizeof(value));
     if (err >= 0) {

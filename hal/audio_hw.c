@@ -5811,8 +5811,11 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *  - read, a plain decimal number, and SPK_GUARD_CAP_MAX (31) or less: the
  *    figure asked for, down to 0 dB (v1a; the limit was 11 until v1c,
  *    22 in v1c and 31 from v1d).
+ *    With the ACDB asked for the limit stays SPK_GUARD_CAP_MAX_ACDB (11):
+ *    the calibration was only ever tried with the cap at 11;
  *  - unreadable, not a plain number, or above the limit (255 included): fail
- *    safe, never less than 24 dB.
+ *    safe, 60 dB with the ACDB asked for (below), and never less than 24
+ *    dB without it.
  * Only the figure asked for is read once. A cap that rises, or a module
  * that is gone, counts from the next start of each stream; a running
  * stream keeps the gain it started with. The start line, the dump of each
@@ -5843,11 +5846,46 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *    "Hal stream dump:" in a plain "dumpsys media.audio_flinger";
  *  - in the dump of the device, which AudioFlinger only asks for with
  *    "dumpsys media.audio_flinger --hal" (or --all).
+ *
+ * With the calibration of the ADSP (h4-3c). persist.vendor.openui.audio_acdb=1
+ * and a reboot make platform_init() load libacdbloader, and from then on the ADSP runs
+ * whatever the .acdb files say on these samples AFTER this guard: the COPP
+ * topology of the device and, on the speaker of tucana, an AFE topology
+ * with the amplifier algorithm of the vendor (0x1000b910). Their gain
+ * cannot be read from the files, so what leaves the ADSP is no longer what
+ * leaves here. While the calibration is asked for, the figure asked for is
+ * persist.vendor.openui.spk_guard_acdb_db alone (0..60; missing or out of
+ * range means 60, gain 32/32768), and spk_guard_db does not count: each
+ * mode has its own property, so that one setprop is one step (h4-4v1;
+ * before, the larger of the two was used). The default is the level of the
+ * first test with the calibration: a boot that asks for the calibration and
+ * forgot this property comes up at 60 dB, not at the lowest step. Lower
+ * figures are explicit setprops, one step at a time as the level is checked
+ * by ear. Without the kernel cap
+ * read at 11 or less (SPK_GUARD_CAP_MAX_ACDB, not 31: no test has run the
+ * calibration over a cap above 11) the guard is 60 dB here, whatever was
+ * asked for, and the log says " ampgain_cap(31,over)". Every
+ * line above carries "acdb(on)" or "acdb(off)": what was asked for, not
+ * whether the loader managed to start.
+ *
+ * The switch is read from ro.vendor.openui.audio_acdb_boot, the copy that
+ * init makes of the persist property once per boot (init.target.rc), never
+ * from the persist property itself. The kernel keeps what the loader gave
+ * it after this process dies: the AFE and ADM topology calibration types
+ * have no dealloc callback (q6afe.c, msm-pcm-routing-v2.c), so the acdb_id
+ * to topology pairs, and the custom topologies in the ADSP, last until the
+ * phone reboots. A HAL restarted after "setprop ...audio_acdb 0" would
+ * otherwise come back with acdb(off) and 24 dB while the ADSP still ran
+ * the modules of the .acdb. With the copy, every HAL process of one boot
+ * takes the same decision, loader and guard, and a change of the persist
+ * property only counts after a reboot.
  */
 #define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
-#define SPK_GUARD_DEFAULT_DB 0 /* h5a: with the kernel cap read */
+#define SPK_GUARD_DEFAULT_DB 0 /* h5a: ACDB off, with the kernel cap read */
+#define SPK_GUARD_ACDB_PROP "persist.vendor.openui.spk_guard_acdb_db"
+#define SPK_GUARD_ACDB_DEFAULT_DB 60
 #define SPK_GUARD_MAX_DB 60
-#define SPK_GUARD_FLOOR_DB 24 /* the least without the kernel cap read */
+#define SPK_GUARD_FLOOR_DB 24 /* the least without the kernel cap read, ACDB off */
 #define SPK_GUARD_UNITY 32768
 #define SPK_GUARD_CAP_PATH "/sys/module/snd_soc_tfa98xx/parameters/ampgain_cap"
 /*
@@ -5860,26 +5898,93 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * compresses 0.86 dB at +9 dB. Music reaches about -9 dBFS RMS after the
  * volume of Android, the level that ran 15 min with the cap at 22, so only
  * the cap can raise it; 31 is chosen pending the music test of h5c at that
- * level. Boost off (DCA 0) whatever the cap. Anything
+ * level. Boost off (DCA 0) whatever the cap, without the ACDB. Anything
  * above 31 keeps the fail safe. The kernel default stays 11; 31 comes
  * from /vendor/lib/modules/modules.options.
  */
 #define SPK_GUARD_CAP_MAX 31
+/* The same limit while the ACDB is asked for (v1c): only measured at 11. */
+#define SPK_GUARD_CAP_MAX_ACDB 11
+#define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
 
 /* What spk_guard_read_cap() found */
-#define SPK_GUARD_CAP_OK 1      /* read, within the limit */
+#define SPK_GUARD_CAP_OK 1      /* read, within the limit of this mode */
 #define SPK_GUARD_CAP_UNREAD 0  /* not read yet */
 #define SPK_GUARD_CAP_BAD (-1)  /* could not be read, or not a plain number */
-#define SPK_GUARD_CAP_OVER (-2) /* read, above the limit */
+#define SPK_GUARD_CAP_OVER (-2) /* read, above the limit of this mode */
 
-/* The figure the property asks for; set once by spk_guard_init(). */
-static int32_t spk_guard_req_db = SPK_GUARD_MAX_DB;
+/* The figure the property of this mode asks for; set once by spk_guard_init(). */
+static int32_t spk_guard_req_db = SPK_GUARD_ACDB_DEFAULT_DB;
 /* The last figure in force and the cap it came from, under spk_guard_lock. */
 static pthread_mutex_t spk_guard_lock = PTHREAD_MUTEX_INITIALIZER;
 static int32_t spk_guard_q15 = 32; /* 60 dB, until spk_guard_init() */
-static int32_t spk_guard_db = SPK_GUARD_MAX_DB;
+static int32_t spk_guard_db = SPK_GUARD_ACDB_DEFAULT_DB;
 static int spk_guard_cap_state = SPK_GUARD_CAP_UNREAD;
 static int spk_guard_cap_val = -1;
+static int openui_acdb = -1; /* not read yet */
+
+/*
+ * Whether the calibration of the ADSP was asked for in this boot. Read
+ * once: the guard and platform_init() must see the same answer. First
+ * called from adev_open(), before any other thread of the HAL exists.
+ * A boot whose init did not write the copy has no calibration in any of
+ * its HAL processes: missing means no.
+ */
+bool openui_acdb_requested(void)
+{
+    if (openui_acdb < 0)
+        openui_acdb = property_get_bool(OPENUI_ACDB_PROP, false) ? 1 : 0;
+    return openui_acdb == 1;
+}
+
+/*
+ * OpenUI (h4-3c2): which part of the ACDB the kernel lets through in this
+ * boot. persist.vendor.openui.audio_acdb_cut, copied once per boot by init
+ * to ro.vendor.openui.audio_acdb_cut_boot (missing or empty: "full", the
+ * whole ACDB of h4-3c). platform_init() hands it to the kernel (mixer
+ * control "OpenUI ACDB Cut") before the loader is opened, and says here
+ * whether it is in force; when it is not, the loader is not opened at all.
+ * Only meaningful with the ACDB asked for.
+ */
+#define OPENUI_ACDB_CUT_PROP "ro.vendor.openui.audio_acdb_cut_boot"
+static char openui_cut[PROPERTY_VALUE_MAX];
+static int openui_cut_state; /* 0: not handed to the kernel yet, 1: in force, -1: refused */
+
+const char *openui_acdb_cut_requested(void)
+{
+    if (openui_cut[0] == '\0') {
+        property_get(OPENUI_ACDB_CUT_PROP, openui_cut, "full");
+        if (openui_cut[0] == '\0')
+            strlcpy(openui_cut, "full", sizeof(openui_cut));
+    }
+    return openui_cut;
+}
+
+void openui_acdb_cut_result(bool in_force)
+{
+    openui_cut_state = in_force ? 1 : -1;
+}
+
+static const char *spk_guard_acdb_str(void)
+{
+    return openui_acdb_requested() ? "on" : "off";
+}
+
+/*
+ * What follows "acdb(on)" in the lines of the guard: " cut(<variant>)",
+ * with ",refused" when the kernel did not take it (then the loader was not
+ * opened). Nothing with the ACDB off.
+ */
+static const char *spk_guard_cut_str(char *buf, size_t len)
+{
+    if (!openui_acdb_requested()) {
+        buf[0] = '\0';
+        return buf;
+    }
+    snprintf(buf, len, " cut(%s%s)", openui_acdb_cut_requested(),
+             openui_cut_state < 0 ? ",refused" : "");
+    return buf;
+}
 
 /* floor(32768 * 10^(-dB/20)), at most unity */
 static int32_t spk_guard_gain(int32_t db)
@@ -5925,18 +6030,22 @@ static int spk_guard_read_cap(int *val, int *err)
         v = v * 10 + (buf[i] - '0');
     }
     *val = v;
-    return v <= SPK_GUARD_CAP_MAX ? SPK_GUARD_CAP_OK : SPK_GUARD_CAP_OVER;
+    return v <= (openui_acdb_requested() ? SPK_GUARD_CAP_MAX_ACDB : SPK_GUARD_CAP_MAX)
+            ? SPK_GUARD_CAP_OK : SPK_GUARD_CAP_OVER;
 }
 
 /*
  * The figure in force for a cap in this state: what was asked for only
- * with the cap read within the limit (31); otherwise what was asked for but
- * never less than 24 dB.
+ * with the cap read within the limit (31, or 11 with the ACDB asked for);
+ * otherwise 60 dB with the ACDB asked
+ * for, and what was asked for but never less than 24 dB without it.
  */
 static int32_t spk_guard_effective_db(int cap_state)
 {
     if (cap_state == SPK_GUARD_CAP_OK)
         return spk_guard_req_db;
+    if (openui_acdb_requested())
+        return SPK_GUARD_ACDB_DEFAULT_DB;
     return spk_guard_req_db > SPK_GUARD_FLOOR_DB ? spk_guard_req_db : SPK_GUARD_FLOOR_DB;
 }
 
@@ -5994,23 +6103,28 @@ static void spk_guard_take(int32_t *db, int32_t *q15, int *cap_state, int *cap_v
 
 static void spk_guard_init(void)
 {
-    int32_t req = property_get_int32(SPK_GUARD_PROP, SPK_GUARD_DEFAULT_DB);
+    const bool acdb = openui_acdb_requested();
+    const char *prop = acdb ? SPK_GUARD_ACDB_PROP : SPK_GUARD_PROP;
+    const int32_t def = acdb ? SPK_GUARD_ACDB_DEFAULT_DB : SPK_GUARD_DEFAULT_DB;
+    int32_t req = property_get_int32(prop, def);
     int32_t db, q15;
     int state, val;
 
     if (req < 0 || req > SPK_GUARD_MAX_DB) {
-        ALOGE("%s: %s=%d is not 0..%d, using %d dB", __func__, SPK_GUARD_PROP,
-              req, SPK_GUARD_MAX_DB, SPK_GUARD_DEFAULT_DB);
-        req = SPK_GUARD_DEFAULT_DB;
+        ALOGE("%s: %s=%d is not 0..%d, using %d dB", __func__, prop,
+              req, SPK_GUARD_MAX_DB, def);
+        req = def;
     }
     spk_guard_req_db = req;
     /* The module may not be loaded yet: then this is the fail safe, and
      * each stream reads the cap again when it starts. */
     spk_guard_take(&db, &q15, &state, &val);
 
+    char cut[PROPERTY_VALUE_MAX + 16];
     char capb[40];
-    ALOGI("%s: speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)%s requested(%d)",
-          __func__, db, q15, SPK_GUARD_UNITY,
+    ALOGI("%s: speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)%s%s requested(%d)",
+          __func__, db, q15, SPK_GUARD_UNITY, spk_guard_acdb_str(),
+          spk_guard_cut_str(cut, sizeof(cut)),
           spk_guard_cap_str(capb, sizeof(capb), state, val), req);
 }
 
@@ -6054,6 +6168,7 @@ static void spk_guard_dump(int fd, const char *prefix, const struct stream_out *
 {
     int32_t db, q15;
     int state, val;
+    char cut[PROPERTY_VALUE_MAX + 16];
     char capb[40];
 
     if (out != NULL) {
@@ -6069,9 +6184,10 @@ static void spk_guard_dump(int fd, const char *prefix, const struct stream_out *
         val = spk_guard_cap_val;
         pthread_mutex_unlock(&spk_guard_lock);
     }
-    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d)%s requested(%d)\n",
-            prefix, db, q15, SPK_GUARD_UNITY,
-              spk_guard_cap_str(capb, sizeof(capb), state, val), spk_guard_req_db);
+    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)%s%s requested(%d)\n",
+            prefix, db, q15, SPK_GUARD_UNITY, spk_guard_acdb_str(),
+            spk_guard_cut_str(cut, sizeof(cut)),
+            spk_guard_cap_str(capb, sizeof(capb), state, val), spk_guard_req_db);
 }
 
 /* Formats spk_guard_apply() can scale; keep in step with its switch. */
@@ -6107,12 +6223,88 @@ static void spk_guard_log_start(const struct stream_out *out)
         what = "samples at unity gain";
     else
         what = "samples attenuated";
+    char cut[PROPERTY_VALUE_MAX + 16];
     char capb[40];
-    ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x)%s",
+    ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x) acdb(%s)%s%s",
           out->openui_guard_db, out->openui_guard_q15, SPK_GUARD_UNITY, what,
           out->usecase, use_case_table[out->usecase], out->format,
+          spk_guard_acdb_str(), spk_guard_cut_str(cut, sizeof(cut)),
           spk_guard_cap_str(capb, sizeof(capb), out->openui_guard_cap_state,
                             out->openui_guard_cap_val));
+}
+
+/*
+ * OpenUI (h4-3c2): starts that fail in a row. With the ADSP stuck (h4-3c,
+ * ACDB on) every start_output_stream() failed and AudioFlinger tried again
+ * on its next write, about every 150 ms: 65 starts in 10 s, each one
+ * powering the amplifier for a few ms. Every failure is said here; from the
+ * third in a row on, out_write() does not try again for a while (2 s, then
+ * twice as long each time, at most 30 s): it returns as it does for any
+ * failed start, after sleeping the length of the buffer, with no PCM opened
+ * and no device enabled. One start of that stream that works clears it.
+ * The count and the hold-off belong to each output stream (struct
+ * stream_out), so that a stream that keeps failing for its own reasons
+ * (A2DP or SCO not ready yet: -EAGAIN) never holds off the others, such as
+ * a ringtone or an alarm on the speaker. The hold-off only applies with
+ * the ACDB on (the only case where the ADSP got stuck); with the ACDB off
+ * failures are only logged and every start is tried as in phase A.
+ * Under adev->lock. The guard does not change.
+ */
+#define OPENUI_START_FAILS_BEFORE_HOLDOFF 3
+#define OPENUI_START_HOLDOFF_FIRST_MS 2000
+#define OPENUI_START_HOLDOFF_MAX_MS 30000
+
+/* adev->lock held. True when this start must not be tried now. */
+static bool openui_start_held_off(struct stream_out *out)
+{
+    const int64_t now = systemTime(SYSTEM_TIME_MONOTONIC);
+
+    if (out->openui_start_holdoff_until_ns == 0 ||
+        now >= out->openui_start_holdoff_until_ns)
+        return false;
+    if (!out->openui_start_holdoff_said) {
+        out->openui_start_holdoff_said = true;
+        ALOGE("speaker guard: stream start held off %d ms after %d failures in a row: usecase(%d: %s)",
+              out->openui_start_holdoff_ms, out->openui_start_fails,
+              out->usecase, use_case_table[out->usecase]);
+    }
+    return true;
+}
+
+/* adev->lock held. */
+static void openui_start_failed(struct stream_out *out, int ret)
+{
+    char cut[PROPERTY_VALUE_MAX + 16];
+
+    out->openui_start_fails++;
+    ALOGE("speaker guard: stream start FAILED (ret %d): usecase(%d: %s) devices(%#x) fails_in_row(%d) acdb(%s)%s",
+          ret, out->usecase, use_case_table[out->usecase],
+          get_device_types(&out->device_list), out->openui_start_fails,
+          spk_guard_acdb_str(), spk_guard_cut_str(cut, sizeof(cut)));
+    if (!openui_acdb_requested() ||
+        out->openui_start_fails < OPENUI_START_FAILS_BEFORE_HOLDOFF)
+        return;
+    if (out->openui_start_holdoff_ms == 0)
+        out->openui_start_holdoff_ms = OPENUI_START_HOLDOFF_FIRST_MS;
+    else if (out->openui_start_holdoff_ms < OPENUI_START_HOLDOFF_MAX_MS)
+        out->openui_start_holdoff_ms *= 2;
+    if (out->openui_start_holdoff_ms > OPENUI_START_HOLDOFF_MAX_MS)
+        out->openui_start_holdoff_ms = OPENUI_START_HOLDOFF_MAX_MS;
+    out->openui_start_holdoff_until_ns = systemTime(SYSTEM_TIME_MONOTONIC) +
+            (int64_t)out->openui_start_holdoff_ms * 1000000LL;
+    out->openui_start_holdoff_said = false;
+}
+
+/* adev->lock held. */
+static void openui_start_ok(struct stream_out *out)
+{
+    if (out->openui_start_fails > 0)
+        ALOGI("speaker guard: stream started after %d failures in a row: usecase(%d: %s)",
+              out->openui_start_fails, out->usecase, use_case_table[out->usecase]);
+    out->openui_start_fails = 0;
+    out->openui_start_holdoff_ms = 0;
+    out->openui_start_holdoff_until_ns = 0;
+    out->openui_start_holdoff_said = false;
 }
 
 static void spk_guard_apply(int32_t g, audio_format_t format, void *buffer, size_t bytes)
@@ -6325,16 +6517,24 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         const int64_t startNs = systemTime(SYSTEM_TIME_MONOTONIC);
 
         pthread_mutex_lock(&adev->lock);
+        if (openui_start_held_off(out)) {
+            out->standby = true;
+            pthread_mutex_unlock(&adev->lock);
+            ret = -EIO;
+            goto exit;
+        }
         if (out->usecase == USECASE_COMPRESS_VOIP_CALL)
             ret = voice_extn_compress_voip_start_output_stream(out);
         else
             ret = start_output_stream(out);
         /* ToDo: If use case is compress offload should return 0 */
         if (ret != 0) {
+            openui_start_failed(out, ret);
             out->standby = true;
             pthread_mutex_unlock(&adev->lock);
             goto exit;
         }
+        openui_start_ok(out);
         out->started = 1;
         out->last_fifo_valid = false; // we're coming out of standby, last_fifo isn't valid.
         spk_guard_log_start(out);

@@ -387,6 +387,12 @@ struct stream_out {
     audio_output_flags_t flags;
     char profile[MAX_STREAM_PROFILE_STR_LEN];
     audio_usecase_t usecase;
+    /* OpenUI (h4-3c2): starts of this stream that failed in a row, and the
+     * hold-off they set (only with the ACDB on). Under adev->lock. */
+    int openui_start_fails;
+    int openui_start_holdoff_ms;
+    int64_t openui_start_holdoff_until_ns;
+    bool openui_start_holdoff_said;
     /* OpenUI (h4-4v1): the speaker guard of this stream, worked out from
      * the kernel cap on AMPGAIN every time it leaves standby
      * (spk_guard_refresh() in out_write()). Under out->lock. */
@@ -778,6 +784,31 @@ struct audio_usecase *get_usecase_from_list(const struct audio_device *adev,
                                                    audio_usecase_t uc_id);
 
 bool is_offload_usecase(audio_usecase_t uc_id);
+
+/*
+ * OpenUI (h4-3c): whether the calibration of the ADSP was asked for in this
+ * boot: ro.vendor.openui.audio_acdb_boot, the copy that init makes of
+ * persist.vendor.openui.audio_acdb. Read once, in adev_open(). When it is
+ * not, libacdbloader is not even loaded. See the speaker guard in audio_hw.c.
+ */
+bool openui_acdb_requested(void);
+
+/*
+ * OpenUI (h4-3c2): the part of the ACDB asked for in this boot,
+ * ro.vendor.openui.audio_acdb_cut_boot ("full" when missing), and whether
+ * platform_init() got the kernel to apply it.
+ */
+const char *openui_acdb_cut_requested(void);
+void openui_acdb_cut_result(bool in_force);
+
+/*
+ * OpenUI: how many calibration requests through setParameters and
+ * getParameters were refused (platform_set_parameters(), get_audiocal()).
+ */
+int openui_cal_refused_count(void);
+
+/* OpenUI: the mixer paths file platform_init() loaded; "" before that. */
+const char *openui_mixer_file_name(void);
 
 bool audio_is_true_native_stream_active(struct audio_device *adev);
 
