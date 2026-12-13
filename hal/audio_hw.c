@@ -769,6 +769,13 @@ bool audio_hw_send_gain_dep_calibration(int level) {
     bool ret_val = false;
     ALOGV("%s: called ...", __func__);
 
+    /*
+     * OpenUI: with the ACDB the gain dependent tables would change the
+     * level in the ADSP, after the speaker guard. Not sent, not cached.
+     */
+    if (openui_acdb_requested())
+        return false;
+
     pthread_mutex_lock(&adev_init_lock);
 
     if (adev != NULL && adev->platform != NULL) {
@@ -5563,6 +5570,17 @@ static int out_set_pcm_volume(struct audio_stream_out *stream, float left,
             return -EINVAL;
         }
 
+        /*
+         * OpenUI: this volume acts in the ADSP, after the speaker guard.
+         * Never above unity, whatever the caller sends (a NaN counts as 0).
+         */
+        if (!(left >= 0.0f && left <= 1.0f)) {
+            const float asked = left;
+
+            left = (asked > 1.0f) ? 1.0f : 0.0f;
+            ALOGW("%s: OpenUI: volume %f is not 0..1, using %f", __func__,
+                  (double)asked, (double)left);
+        }
         int volume = (int) (left * PCM_PLAYBACK_VOLUME_MAX);
         int ret = mixer_ctl_set_value(ctl, 0, volume);
         if (ret < 0) {
@@ -6688,7 +6706,8 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         spk_guard_log_start(out);
         spk_mono_start(adev, out);
 
-        if ((last_known_cal_step != -1) && (adev->platform != NULL)) {
+        if ((last_known_cal_step != -1) && (adev->platform != NULL) &&
+            !openui_acdb_requested()) {
             ALOGD("%s: retry previous failed cal level set", __func__);
             platform_send_gain_dep_cal(adev->platform, last_known_cal_step);
             last_known_cal_step = -1;
