@@ -5856,8 +5856,9 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *  - read, a plain decimal number, and SPK_GUARD_CAP_MAX (31) or less: the
  *    figure asked for, down to 0 dB (v1a; the limit was 11 until v1c,
  *    22 in v1c and 31 from v1d).
- *    With the ACDB asked for the limit stays SPK_GUARD_CAP_MAX_ACDB (11):
- *    the calibration was only ever tried with the cap at 11;
+ *    With the ACDB asked for the limit is SPK_GUARD_CAP_MAX_ACDB, 31 too
+ *    (11 before): the level of each device then comes down from 60 dB
+ *    through its own figure (below);
  *  - unreadable, not a plain number, or above the limit (255 included): fail
  *    safe, 60 dB with the ACDB asked for (below), and never less than 24
  *    dB without it.
@@ -5992,8 +5993,13 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * from /vendor/lib/modules/modules.options.
  */
 #define SPK_GUARD_CAP_MAX 31
-/* The same limit while the ACDB is asked for (v1c): only measured at 11. */
-#define SPK_GUARD_CAP_MAX_ACDB 11
+/*
+ * The same limit while the ACDB is asked for. It was 11, the only cap the
+ * calibration had run over, when one figure covered every device. With a
+ * figure per kind of device, each 60 dB until it is lowered step by step
+ * at the cap in use, the limit is the one of the boots without the ACDB.
+ */
+#define SPK_GUARD_CAP_MAX_ACDB 31
 #define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
 
 /* What spk_guard_read_cap() found */
@@ -6159,7 +6165,7 @@ static int spk_guard_read_cap(int *val, int *err)
 
 /*
  * The figure in force for a cap in this state: what was asked for only
- * with the cap read within the limit (31, or 11 with the ACDB asked for);
+ * with the cap read within the limit (31, with or without the ACDB);
  * otherwise 60 dB with the ACDB asked
  * for, and what was asked for but never less than 24 dB without it.
  * With the ACDB asked for this is the figure before the device is known
