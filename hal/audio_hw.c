@@ -6697,7 +6697,9 @@ static void spk_guard_confirm(struct audio_device *adev, struct stream_out *out,
  * the ACDB asked for, a running playback stream whose new device is of
  * another kind, or has another figure, is marked: enable_audio_route()
  * then leaves it unrouted and out_write() restarts it. The figures are
- * compared for a usable cap: only the devices count here.
+ * compared for a usable cap: only the devices count here. A stream inside
+ * its own start, which may select a device twice, has nothing queued and
+ * is not marked: spk_guard_confirm() reads the device it ends on.
  */
 static void spk_guard_device_change(const struct audio_usecase *usecase,
                                     snd_device_t new_snd_device)
@@ -6710,7 +6712,8 @@ static void spk_guard_device_change(const struct audio_usecase *usecase,
         usecase->type != PCM_PLAYBACK)
         return;
     out = usecase->stream.out;
-    if (out == NULL || usecase->out_snd_device == SND_DEVICE_NONE)
+    if (out == NULL || !out->started ||
+        usecase->out_snd_device == SND_DEVICE_NONE)
         return;
     old_db = spk_guard_class_db(SPK_GUARD_CAP_OK, usecase->out_snd_device,
                                 &old_cls, &acdb_id, &reason);
