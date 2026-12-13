@@ -1174,6 +1174,11 @@ int pcm_ioctl(struct pcm *pcm, int request, ...)
     return ioctl(pcm_fd, request, arg);
 }
 
+/* OpenUI speaker guard, defined before out_write() */
+static bool spk_guard_route_held(const struct audio_usecase *usecase);
+static void spk_guard_device_change(const struct audio_usecase *usecase,
+                                    snd_device_t new_snd_device);
+
 int enable_audio_route(struct audio_device *adev,
                        struct audio_usecase *usecase)
 {
@@ -1186,6 +1191,10 @@ int enable_audio_route(struct audio_device *adev,
 
     if (usecase == NULL)
         return -EINVAL;
+
+    /* OpenUI: a stream that must restart for its new device stays unrouted. */
+    if (spk_guard_route_held(usecase))
+        return 0;
 
     ALOGV("%s: enter: usecase(%d)", __func__, usecase->id);
 
@@ -1887,6 +1896,7 @@ static void check_usecases_codec_backend(struct audio_device *adev,
             usecase = node_to_item(node, struct audio_usecase, list);
             /* Update the out_snd_device only before enabling the audio route */
             if (switch_device[usecase->id]) {
+                spk_guard_device_change(usecase, derive_snd_device[usecase->id]);
                 usecase->out_snd_device = derive_snd_device[usecase->id];
                 ALOGD("%s:becf: enabling usecase (%s) on (%s)", __func__,
                      use_case_table[usecase->id],
@@ -2983,6 +2993,7 @@ int select_devices(struct audio_device *adev, audio_usecase_t uc_id)
                                                         in_snd_device);
 
     usecase->in_snd_device = in_snd_device;
+    spk_guard_device_change(usecase, out_snd_device);
     usecase->out_snd_device = out_snd_device;
 
     audio_extn_utils_update_stream_app_type_cfg_for_usecase(adev,
@@ -3741,6 +3752,8 @@ static int stop_output_stream(struct stream_out *out)
     }
 
     list_remove(&uc_info->list);
+    /* OpenUI: the next start works out the device again. */
+    android_atomic_release_store(0, &out->openui_guard_restart);
     out->started = 0;
     if (is_offload_usecase(out->usecase) &&
         (audio_extn_passthru_is_passthrough_stream(out))) {
@@ -5002,6 +5015,18 @@ int route_output_stream(struct stream_out *out,
              ALOGD("%s, svc_int(%ld),reconfig(%d)",__func__,service_interval, reconfig);
         }
 
+        /*
+         * OpenUI: with the ACDB a buffer only plays on the kind of device
+         * it was scaled for. A running stream is not moved: it goes to
+         * standby here, under both locks, which drops what it had queued,
+         * and its next write starts on the new device with the figure of
+         * that device.
+         */
+        if (!out->standby && !same_dev && openui_acdb_requested()) {
+            ALOGI("speaker guard: routing change, acdb(on): standby before the new device: usecase(%d: %s)",
+                  out->usecase, use_case_table[out->usecase]);
+            out_standby_l(&out->stream.common);
+        }
         if (!out->standby) {
             if (!same_dev) {
                 ALOGV("update routing change");
@@ -5899,7 +5924,21 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * the three figures; once started, spk_guard_confirm() works out the
  * figure of the device in use, replaces that first buffer by silence if
  * the device needs more than it got, and the buffers that follow are
- * scaled with the figure of the device. Every
+ * scaled with the figure of the device.
+ * A buffer scaled for one kind of device must not play on another, so with
+ * the calibration asked for a running stream is never moved to a device
+ * of another kind:
+ *  - a routing request for another device puts the stream in standby
+ *    (route_output_stream()); what it had queued is dropped and its next
+ *    write starts on the new device;
+ *  - when anything else moves its usecase (another stream that starts or
+ *    stops, Bluetooth, the end of a call), spk_guard_device_change() marks
+ *    the stream, enable_audio_route() leaves it unrouted and the next
+ *    out_write() restarts it;
+ *  - out_write() also looks at the device before each buffer, when the
+ *    lock is free, and silences the buffer if the kind is not the one of
+ *    the stream.
+ * Every
  * line above carries "acdb(on)" or "acdb(off)": what was asked for, not
  * whether the loader managed to start. With "acdb(on)" the start line and
  * the dump of a running stream add " class(speaker|earpiece|wired|combo|
@@ -5996,6 +6035,9 @@ static int32_t spk_guard_hph_db = SPK_GUARD_ACDB_DEFAULT_DB;
 static bool spk_guard_spk_bad = true;
 static bool spk_guard_ear_bad = true;
 static bool spk_guard_hph_bad = true;
+/* Streams restarted for a new device, and routes held meanwhile; for the dump. */
+static volatile int32_t spk_guard_restart_count;
+static volatile int32_t spk_guard_route_held_count;
 /* The last figure in force and the cap it came from, under spk_guard_lock. */
 static pthread_mutex_t spk_guard_lock = PTHREAD_MUTEX_INITIALIZER;
 static int32_t spk_guard_q15 = 32; /* 60 dB, until spk_guard_init() */
@@ -6451,6 +6493,7 @@ static void spk_guard_stream_init(struct stream_out *out)
     out->openui_guard_cap_state = spk_guard_cap_state;
     out->openui_guard_cap_val = spk_guard_cap_val;
     pthread_mutex_unlock(&spk_guard_lock);
+    out->openui_guard_restart = 0;
     out->openui_guard_class = SPK_GUARD_CLASS_STANDBY;
     out->openui_guard_snd = SND_DEVICE_NONE;
     out->openui_guard_acdb_id = -1;
@@ -6523,8 +6566,10 @@ static void spk_guard_dump_devices(int fd)
 
     if (!openui_acdb_requested())
         return;
-    dprintf(fd, "OpenUI speaker guard: per device: %s cal_refused(%d)\n",
+    dprintf(fd, "OpenUI speaker guard: per device: %s restarts(%d) route_held(%d) cal_refused(%d)\n",
             spk_guard_devices_str(devs, sizeof(devs)),
+            android_atomic_acquire_load(&spk_guard_restart_count),
+            android_atomic_acquire_load(&spk_guard_route_held_count),
             openui_cal_refused_count());
     dprintf(fd, "OpenUI mixer file: %s\n", openui_mixer_file_name());
 }
@@ -6637,6 +6682,85 @@ static void spk_guard_confirm(struct audio_device *adev, struct stream_out *out,
     out->openui_guard_acdb_id = acdb_id;
     out->openui_guard_reason = reason;
     spk_guard_log_start(out, first_db, silenced);
+}
+
+/*
+ * adev->lock held, just before the snd device of a usecase is replaced
+ * (check_usecases_codec_backend() and select_devices(); both have closed
+ * its route by then and are about to enable it on the new device). With
+ * the ACDB asked for, a running playback stream whose new device is of
+ * another kind, or has another figure, is marked: enable_audio_route()
+ * then leaves it unrouted and out_write() restarts it. The figures are
+ * compared for a usable cap: only the devices count here.
+ */
+static void spk_guard_device_change(const struct audio_usecase *usecase,
+                                    snd_device_t new_snd_device)
+{
+    struct stream_out *out;
+    int old_cls, new_cls, acdb_id, reason;
+    int32_t old_db, new_db;
+
+    if (!openui_acdb_requested() || usecase == NULL ||
+        usecase->type != PCM_PLAYBACK)
+        return;
+    out = usecase->stream.out;
+    if (out == NULL || usecase->out_snd_device == SND_DEVICE_NONE)
+        return;
+    old_db = spk_guard_class_db(SPK_GUARD_CAP_OK, usecase->out_snd_device,
+                                &old_cls, &acdb_id, &reason);
+    new_db = spk_guard_class_db(SPK_GUARD_CAP_OK, new_snd_device,
+                                &new_cls, &acdb_id, &reason);
+    if (old_cls == new_cls && old_db == new_db)
+        return;
+    android_atomic_release_store(1, &out->openui_guard_restart);
+    ALOGW("speaker guard: device change: class(%s -> %s) snd_device(%d: %s -> %d: %s): route held, restart: usecase(%d: %s)",
+          spk_guard_class_str(old_cls), spk_guard_class_str(new_cls),
+          usecase->out_snd_device,
+          platform_get_snd_device_name(usecase->out_snd_device),
+          new_snd_device, platform_get_snd_device_name(new_snd_device),
+          usecase->id, use_case_table[usecase->id]);
+}
+
+/*
+ * adev->lock held, from enable_audio_route(). True for a playback usecase
+ * marked by spk_guard_device_change(): its route stays closed, so that
+ * neither what the stream has queued nor a buffer on its way reaches the
+ * new device at the level of the old one.
+ */
+static bool spk_guard_route_held(const struct audio_usecase *usecase)
+{
+    const struct stream_out *out;
+
+    if (!openui_acdb_requested() || usecase->type != PCM_PLAYBACK)
+        return false;
+    out = usecase->stream.out;
+    if (out == NULL || android_atomic_acquire_load(&out->openui_guard_restart) == 0)
+        return false;
+    android_atomic_inc(&spk_guard_route_held_count);
+    ALOGW("speaker guard: route not enabled, restart pending: usecase(%d: %s)",
+          usecase->id, use_case_table[usecase->id]);
+    return true;
+}
+
+/*
+ * out->lock held, first thing in out_write(), with the ACDB asked for. A
+ * running stream that was marked, or that runs without a device worked
+ * out for it, goes through standby: the write that follows starts it again
+ * and spk_guard_confirm() gives it the figure of the device it has now.
+ */
+static void spk_guard_restart(struct audio_device *adev, struct stream_out *out)
+{
+    if (out->standby ||
+        (android_atomic_acquire_load(&out->openui_guard_restart) == 0 &&
+         out->openui_guard_class != SPK_GUARD_CLASS_STANDBY))
+        return;
+    pthread_mutex_lock(&adev->lock);
+    android_atomic_inc(&spk_guard_restart_count);
+    ALOGW("speaker guard: restart: usecase(%d: %s)",
+          out->usecase, use_case_table[out->usecase]);
+    out_standby_l(&out->stream.common);
+    android_atomic_release_store(0, &out->openui_guard_restart);
+    pthread_mutex_unlock(&adev->lock);
 }
 
 /*
@@ -6880,21 +7004,40 @@ static void spk_mono_start(struct audio_device *adev, struct stream_out *out)
  * select_devices() can change on behalf of another stream. Never waits
  * for adev->lock. Every stream follows, so that the dump names the device
  * in use; only a change of the downmix itself is logged.
+ *
+ * With the ACDB asked for, the same look checks the speaker guard: the
+ * device in use must be of the kind the stream was scaled for. It always
+ * is, since a stream restarts before it plays on another kind; if it ever
+ * is not, the answer is true (the caller silences this buffer) and the
+ * stream is marked to restart.
  */
-static void spk_mono_follow(struct audio_device *adev, struct stream_out *out)
+static bool spk_mono_follow(struct audio_device *adev, struct stream_out *out)
 {
     bool was;
+    bool mismatch = false;
 
     if (pthread_mutex_trylock(&adev->lock) != 0)
-        return;
+        return false;
     was = spk_mono_active(out);
     spk_mono_route(adev, out);
+    if (openui_acdb_requested() &&
+        spk_guard_class_of(out->openui_mono_snd) != out->openui_guard_class) {
+        mismatch = true;
+        android_atomic_release_store(1, &out->openui_guard_restart);
+    }
     pthread_mutex_unlock(&adev->lock);
+    if (mismatch)
+        ALOGE("speaker guard: class mismatch: stored(%s) now(%s) snd_device(%d: %s): buffer silenced, restart",
+              spk_guard_class_str(out->openui_guard_class),
+              spk_guard_class_str(spk_guard_class_of(out->openui_mono_snd)),
+              out->openui_mono_snd,
+              platform_get_snd_device_name(out->openui_mono_snd));
     if (was != spk_mono_active(out))
         ALOGI("speaker mono: device change: downmix %s: usecase(%d: %s) snd_device(%d: %s)",
               spk_mono_str(out), out->usecase, use_case_table[out->usecase],
               out->openui_mono_snd,
               platform_get_snd_device_name(out->openui_mono_snd));
+    return mismatch;
 }
 
 static void spk_mono_dump(int fd, const char *prefix, const struct stream_out *out)
@@ -6967,8 +7110,11 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
      * the samples at their original level. Same in-place write on the
      * caller's buffer as the "muted" case further down. A stream about to
      * leave standby reads the kernel cap again first (h4-4v1): its first
-     * buffer already goes out with the gain of this start.
+     * buffer already goes out with the gain of this start. With the ACDB
+     * asked for, a stream whose device changed under it restarts first.
      */
+    if (openui_acdb_requested())
+        spk_guard_restart(adev, out);
     if (out->standby)
         spk_guard_refresh(out);
     spk_guard_apply(out->openui_guard_q15, out->format, (void *)buffer, bytes);
@@ -7118,7 +7264,8 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
      * OpenUI speaker mono downmix: after the guard, and after the start
      * above, which is what gives the first buffer its device.
      */
-    spk_mono_follow(adev, out);
+    if (spk_mono_follow(adev, out))
+        spk_guard_silence(out->format, (void *)buffer, bytes);
     if (spk_mono_active(out))
         spk_mono_apply((void *)buffer, bytes);
 

@@ -407,6 +407,9 @@ struct stream_out {
     snd_device_t openui_guard_snd;
     int openui_guard_acdb_id;
     int openui_guard_reason;
+    /* Set under adev->lock when the usecase of this stream is moved to a
+     * device with another figure; out_write() then restarts the stream. */
+    volatile int32_t openui_guard_restart;
     /* OpenUI: mono downmix for the speaker (spk_mono_apply() in
      * out_write()). Under out->lock. */
     bool openui_mono_on;            /* the property, read at every start */
