@@ -223,6 +223,17 @@ int voice_start_usecase(struct audio_device *adev, audio_usecase_t usecase_id)
     struct pcm_config voice_config = pcm_config_voice_call;
     bool is_in_call = (AUDIO_MODE_IN_CALL == adev->mode);
 
+    /*
+     * OpenUI: a call stays inside the ADSP, where the speaker guard cannot
+     * attenuate it, and with the ACDB it would run the voice calibration at
+     * a level nobody has checked.
+     */
+    if (openui_acdb_requested()) {
+        ALOGE("OpenUI: voice call refused with ACDB: usecase(%s)",
+              use_case_table[usecase_id]);
+        return -ENOSYS;
+    }
+
     ALOGD("%s: enter usecase:%s", __func__, use_case_table[usecase_id]);
 
     session = (struct voice_session *)voice_get_session_from_use_case(adev, usecase_id);
@@ -701,6 +712,13 @@ int voice_set_volume(struct audio_device *adev, float volume)
 int voice_start_call(struct audio_device *adev)
 {
     int ret = 0;
+
+    /* OpenUI: refused before the call state changes, see voice_start_usecase(). */
+    if (openui_acdb_requested()) {
+        ALOGE("OpenUI: voice call refused with ACDB: usecase(%s)",
+              use_case_table[USECASE_VOICE_CALL]);
+        return -ENOSYS;
+    }
 
     adev->voice.in_call = true;
 

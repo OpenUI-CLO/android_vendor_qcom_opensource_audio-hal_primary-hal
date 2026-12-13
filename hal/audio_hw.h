@@ -400,6 +400,16 @@ struct stream_out {
     int32_t openui_guard_q15;
     int openui_guard_cap_state;
     int openui_guard_cap_val;
+    /* OpenUI: with the ACDB asked for, the device the figure above was
+     * worked out for when the stream started (spk_guard_confirm()). Under
+     * out->lock. */
+    int openui_guard_class;
+    snd_device_t openui_guard_snd;
+    int openui_guard_acdb_id;
+    int openui_guard_reason;
+    /* Set under adev->lock when the usecase of this stream is moved to a
+     * device with another figure; out_write() then restarts the stream. */
+    volatile int32_t openui_guard_restart;
     /* Array of supported channel mask configurations. +1 so that the last entry is always 0 */
     audio_channel_mask_t supported_channel_masks[MAX_SUPPORTED_CHANNEL_MASKS + 1];
     audio_format_t supported_formats[MAX_SUPPORTED_FORMATS+1];

@@ -769,6 +769,13 @@ bool audio_hw_send_gain_dep_calibration(int level) {
     bool ret_val = false;
     ALOGV("%s: called ...", __func__);
 
+    /*
+     * OpenUI: with the ACDB the gain dependent tables would change the
+     * level in the ADSP, after the speaker guard. Not sent, not cached.
+     */
+    if (openui_acdb_requested())
+        return false;
+
     pthread_mutex_lock(&adev_init_lock);
 
     if (adev != NULL && adev->platform != NULL) {
@@ -1167,6 +1174,11 @@ int pcm_ioctl(struct pcm *pcm, int request, ...)
     return ioctl(pcm_fd, request, arg);
 }
 
+/* OpenUI speaker guard, defined before out_write() */
+static bool spk_guard_route_held(const struct audio_usecase *usecase);
+static void spk_guard_device_change(const struct audio_usecase *usecase,
+                                    snd_device_t new_snd_device);
+
 int enable_audio_route(struct audio_device *adev,
                        struct audio_usecase *usecase)
 {
@@ -1179,6 +1191,10 @@ int enable_audio_route(struct audio_device *adev,
 
     if (usecase == NULL)
         return -EINVAL;
+
+    /* OpenUI: a stream that must restart for its new device stays unrouted. */
+    if (spk_guard_route_held(usecase))
+        return 0;
 
     ALOGV("%s: enter: usecase(%d)", __func__, usecase->id);
 
@@ -1880,6 +1896,7 @@ static void check_usecases_codec_backend(struct audio_device *adev,
             usecase = node_to_item(node, struct audio_usecase, list);
             /* Update the out_snd_device only before enabling the audio route */
             if (switch_device[usecase->id]) {
+                spk_guard_device_change(usecase, derive_snd_device[usecase->id]);
                 usecase->out_snd_device = derive_snd_device[usecase->id];
                 ALOGD("%s:becf: enabling usecase (%s) on (%s)", __func__,
                      use_case_table[usecase->id],
@@ -2976,6 +2993,7 @@ int select_devices(struct audio_device *adev, audio_usecase_t uc_id)
                                                         in_snd_device);
 
     usecase->in_snd_device = in_snd_device;
+    spk_guard_device_change(usecase, out_snd_device);
     usecase->out_snd_device = out_snd_device;
 
     audio_extn_utils_update_stream_app_type_cfg_for_usecase(adev,
@@ -3734,6 +3752,8 @@ static int stop_output_stream(struct stream_out *out)
     }
 
     list_remove(&uc_info->list);
+    /* OpenUI: the next start works out the device again. */
+    android_atomic_release_store(0, &out->openui_guard_restart);
     out->started = 0;
     if (is_offload_usecase(out->usecase) &&
         (audio_extn_passthru_is_passthrough_stream(out))) {
@@ -4993,6 +5013,18 @@ int route_output_stream(struct stream_out *out,
              ALOGD("%s, svc_int(%ld),reconfig(%d)",__func__,service_interval, reconfig);
         }
 
+        /*
+         * OpenUI: with the ACDB a buffer only plays on the kind of device
+         * it was scaled for. A running stream is not moved: it goes to
+         * standby here, under both locks, which drops what it had queued,
+         * and its next write starts on the new device with the figure of
+         * that device.
+         */
+        if (!out->standby && !same_dev && openui_acdb_requested()) {
+            ALOGI("speaker guard: routing change, acdb(on): standby before the new device: usecase(%d: %s)",
+                  out->usecase, use_case_table[out->usecase]);
+            out_standby_l(&out->stream.common);
+        }
         if (!out->standby) {
             if (!same_dev) {
                 ALOGV("update routing change");
@@ -5561,6 +5593,17 @@ static int out_set_pcm_volume(struct audio_stream_out *stream, float left,
             return -EINVAL;
         }
 
+        /*
+         * OpenUI: this volume acts in the ADSP, after the speaker guard.
+         * Never above unity, whatever the caller sends (a NaN counts as 0).
+         */
+        if (!(left >= 0.0f && left <= 1.0f)) {
+            const float asked = left;
+
+            left = (asked > 1.0f) ? 1.0f : 0.0f;
+            ALOGW("%s: OpenUI: volume %f is not 0..1, using %f", __func__,
+                  (double)asked, (double)left);
+        }
         int volume = (int) (left * PCM_PLAYBACK_VOLUME_MAX);
         int ret = mixer_ctl_set_value(ctl, 0, volume);
         if (ret < 0) {
@@ -5811,8 +5854,9 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *  - read, a plain decimal number, and SPK_GUARD_CAP_MAX (31) or less: the
  *    figure asked for, down to 0 dB (v1a; the limit was 11 until v1c,
  *    22 in v1c and 31 from v1d).
- *    With the ACDB asked for the limit stays SPK_GUARD_CAP_MAX_ACDB (11):
- *    the calibration was only ever tried with the cap at 11;
+ *    With the ACDB asked for the limit is SPK_GUARD_CAP_MAX_ACDB, 31 too
+ *    (11 before): the level of each device then comes down from 60 dB
+ *    through its own figure (below);
  *  - unreadable, not a plain number, or above the limit (255 included): fail
  *    safe, 60 dB with the ACDB asked for (below), and never less than 24
  *    dB without it.
@@ -5850,23 +5894,57 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * With the calibration of the ADSP (h4-3c). persist.vendor.openui.audio_acdb=1
  * and a reboot make platform_init() load libacdbloader, and from then on the ADSP runs
  * whatever the .acdb files say on these samples AFTER this guard: the COPP
- * topology of the device and, on the speaker of tucana, an AFE topology
+ * topology of each device and, on the speaker of tucana, an AFE topology
  * with the amplifier algorithm of the vendor (0x1000b910). Their gain
  * cannot be read from the files, so what leaves the ADSP is no longer what
- * leaves here. While the calibration is asked for, the figure asked for is
- * persist.vendor.openui.spk_guard_acdb_db alone (0..60; missing or out of
- * range means 60, gain 32/32768), and spk_guard_db does not count: each
- * mode has its own property, so that one setprop is one step (h4-4v1;
- * before, the larger of the two was used). The default is the level of the
- * first test with the calibration: a boot that asks for the calibration and
- * forgot this property comes up at 60 dB, not at the lowest step. Lower
- * figures are explicit setprops, one step at a time as the level is checked
- * by ear. Without the kernel cap
- * read at 11 or less (SPK_GUARD_CAP_MAX_ACDB, not 31: no test has run the
- * calibration over a cap above 11) the guard is 60 dB here, whatever was
- * asked for, and the log says " ampgain_cap(31,over)". Every
+ * leaves here, and it is not the same on every device. While the
+ * calibration is asked for, spk_guard_db does not count and each kind of
+ * device has a figure of its own, a persist property that init copies once
+ * per boot (init.target.rc). Only the copies are read, once, when the
+ * device is opened, so that a HAL that starts again keeps the level of
+ * its boot:
+ *   speaker   persist.vendor.openui.guard_acdb_spk_db   12..60
+ *   earpiece  persist.vendor.openui.guard_acdb_ear_db    0..60
+ *   wired     persist.vendor.openui.guard_acdb_hph_db    0..60
+ * One or two decimal digits and nothing else. Missing, anything else or
+ * out of range is 60 dB for that kind (gain 32/32768) and an error line: a
+ * boot that asks for the calibration and forgot a property comes up at 60
+ * dB there, not at the lowest step. Lower figures are explicit setprops
+ * and a reboot, one step at a time as the level is checked by ear.
+ *  - speaker and headphones together take the larger of their two figures;
+ *  - the earpiece of a call counts as the earpiece; every other device
+ *    (line out, the speaker and the headphones of a call, USB,
+ *    Bluetooth...) is at 60 dB, whatever the properties say;
+ *  - a device only gets its figure with the acdb id its level was checked
+ *    with (10011, 7 and 10012); with another id, 60 dB;
+ *  - without the kernel cap read at SPK_GUARD_CAP_MAX_ACDB or less, 60 dB
+ *    on every device.
+ * The device of a stream is not known until it has started. The first
+ * buffer of each start is scaled, before the start, with the largest of
+ * the three figures; once started, spk_guard_confirm() works out the
+ * figure of the device in use, replaces that first buffer by silence if
+ * the device needs more than it got, and the buffers that follow are
+ * scaled with the figure of the device.
+ * A buffer scaled for one kind of device must not play on another, so with
+ * the calibration asked for a running stream is never moved to a device
+ * of another kind:
+ *  - a routing request for another device puts the stream in standby
+ *    (route_output_stream()); what it had queued is dropped and its next
+ *    write starts on the new device;
+ *  - when anything else moves its usecase (another stream that starts or
+ *    stops, Bluetooth, the end of a call), spk_guard_device_change() marks
+ *    the stream, enable_audio_route() leaves it unrouted and the next
+ *    out_write() restarts it;
+ *  - out_write() also looks at the device before each buffer, when the
+ *    lock is free, and silences the buffer if the kind is not the one of
+ *    the stream.
+ * Every
  * line above carries "acdb(on)" or "acdb(off)": what was asked for, not
- * whether the loader managed to start.
+ * whether the loader managed to start. With "acdb(on)" the start line and
+ * the dump of a running stream add " class(speaker|earpiece|wired|combo|
+ * other) snd_device(N: name) acdb_id(N)", and " reason(cap|prop|device|
+ * acdb_id)" when the 60 dB are not the figure asked for; the dump of the
+ * device adds a line with the figure of each kind.
  *
  * The switch is read from ro.vendor.openui.audio_acdb_boot, the copy that
  * init makes of the persist property once per boot (init.target.rc), never
@@ -5882,8 +5960,19 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  */
 #define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
 #define SPK_GUARD_DEFAULT_DB 0 /* h5a: ACDB off, with the kernel cap read */
-#define SPK_GUARD_ACDB_PROP "persist.vendor.openui.spk_guard_acdb_db"
+/* With the ACDB asked for: the copies init makes of the three figures. */
+#define SPK_GUARD_ACDB_SPK_PROP "ro.vendor.openui.guard_acdb_spk_boot"
+#define SPK_GUARD_ACDB_EAR_PROP "ro.vendor.openui.guard_acdb_ear_boot"
+#define SPK_GUARD_ACDB_HPH_PROP "ro.vendor.openui.guard_acdb_hph_boot"
+/* The single figure of earlier builds: not read any more, only reported. */
+#define SPK_GUARD_ACDB_OLD_PROP "persist.vendor.openui.spk_guard_acdb_db"
 #define SPK_GUARD_ACDB_DEFAULT_DB 60
+/* The least the speaker can ask for with the ACDB. */
+#define SPK_GUARD_ACDB_SPK_MIN_DB 12
+/* The acdb id each kind of device was checked with (stock ids). */
+#define SPK_GUARD_ACDB_ID_SPK 10011
+#define SPK_GUARD_ACDB_ID_EAR 7
+#define SPK_GUARD_ACDB_ID_HPH 10012
 #define SPK_GUARD_MAX_DB 60
 #define SPK_GUARD_FLOOR_DB 24 /* the least without the kernel cap read, ACDB off */
 #define SPK_GUARD_UNITY 32768
@@ -5903,8 +5992,13 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * from /vendor/lib/modules/modules.options.
  */
 #define SPK_GUARD_CAP_MAX 31
-/* The same limit while the ACDB is asked for (v1c): only measured at 11. */
-#define SPK_GUARD_CAP_MAX_ACDB 11
+/*
+ * The same limit while the ACDB is asked for. It was 11, the only cap the
+ * calibration had run over, when one figure covered every device. With a
+ * figure per kind of device, each 60 dB until it is lowered step by step
+ * at the cap in use, the limit is the one of the boots without the ACDB.
+ */
+#define SPK_GUARD_CAP_MAX_ACDB 31
 #define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
 
 /* What spk_guard_read_cap() found */
@@ -5913,8 +6007,42 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 #define SPK_GUARD_CAP_BAD (-1)  /* could not be read, or not a plain number */
 #define SPK_GUARD_CAP_OVER (-2) /* read, above the limit of this mode */
 
-/* The figure the property of this mode asks for; set once by spk_guard_init(). */
+/* With the ACDB asked for: the kind of device a stream plays on. */
+enum {
+    SPK_GUARD_CLASS_STANDBY = 0, /* not started: no device yet */
+    SPK_GUARD_CLASS_SPEAKER,
+    SPK_GUARD_CLASS_EARPIECE,
+    SPK_GUARD_CLASS_WIRED,
+    SPK_GUARD_CLASS_COMBO,       /* speaker and headphones */
+    SPK_GUARD_CLASS_OTHER,
+};
+
+/* With the ACDB asked for: why a stream is at 60 dB without having asked. */
+enum {
+    SPK_GUARD_REASON_NONE = 0,
+    SPK_GUARD_REASON_CAP,     /* kernel cap not read, or above the limit */
+    SPK_GUARD_REASON_PROP,    /* the property of that kind is not a figure */
+    SPK_GUARD_REASON_DEVICE,  /* a device with no figure of its own */
+    SPK_GUARD_REASON_ACDB_ID, /* not the acdb id the figure was checked with */
+};
+
+/*
+ * The figure the property of this mode asks for; set once by
+ * spk_guard_init(). With the ACDB asked for, the largest of the three
+ * below: what the first buffer of every start gets.
+ */
 static int32_t spk_guard_req_db = SPK_GUARD_ACDB_DEFAULT_DB;
+/* With the ACDB asked for: the figure of each kind; set once by spk_guard_init(). */
+static int32_t spk_guard_spk_db = SPK_GUARD_ACDB_DEFAULT_DB;
+static int32_t spk_guard_ear_db = SPK_GUARD_ACDB_DEFAULT_DB;
+static int32_t spk_guard_hph_db = SPK_GUARD_ACDB_DEFAULT_DB;
+/* Its property was missing or not a figure: 60 dB with reason(prop). */
+static bool spk_guard_spk_bad = true;
+static bool spk_guard_ear_bad = true;
+static bool spk_guard_hph_bad = true;
+/* Streams restarted for a new device, and routes held meanwhile; for the dump. */
+static volatile int32_t spk_guard_restart_count;
+static volatile int32_t spk_guard_route_held_count;
 /* The last figure in force and the cap it came from, under spk_guard_lock. */
 static pthread_mutex_t spk_guard_lock = PTHREAD_MUTEX_INITIALIZER;
 static int32_t spk_guard_q15 = 32; /* 60 dB, until spk_guard_init() */
@@ -6036,9 +6164,12 @@ static int spk_guard_read_cap(int *val, int *err)
 
 /*
  * The figure in force for a cap in this state: what was asked for only
- * with the cap read within the limit (31, or 11 with the ACDB asked for);
+ * with the cap read within the limit (31, with or without the ACDB);
  * otherwise 60 dB with the ACDB asked
  * for, and what was asked for but never less than 24 dB without it.
+ * With the ACDB asked for this is the figure before the device is known
+ * (the largest of the three); spk_guard_confirm() gives the one of the
+ * device.
  */
 static int32_t spk_guard_effective_db(int cap_state)
 {
@@ -6059,6 +6190,197 @@ static const char *spk_guard_cap_str(char *buf, size_t len, int state, int val)
     else
         snprintf(buf, len, " ampgain_cap(unread)");
     return buf;
+}
+
+/*
+ * A figure in dB as init copied it: one or two decimal digits and nothing
+ * else, within lo..hi. Anything else is -1.
+ */
+static int spk_guard_parse_db(const char *s, int lo, int hi)
+{
+    int v;
+
+    if (s == NULL || s[0] < '0' || s[0] > '9')
+        return -1;
+    v = s[0] - '0';
+    if (s[1] != '\0') {
+        if (s[1] < '0' || s[1] > '9' || s[2] != '\0')
+            return -1;
+        v = v * 10 + (s[1] - '0');
+    }
+    return (v < lo || v > hi) ? -1 : v;
+}
+
+/* The kind of device, for the figures of the boots with the ACDB. */
+static int spk_guard_class_of(snd_device_t snd_device)
+{
+    switch (snd_device) {
+    case SND_DEVICE_OUT_SPEAKER:
+    case SND_DEVICE_OUT_SPEAKER_REVERSE:
+        return SPK_GUARD_CLASS_SPEAKER;
+    case SND_DEVICE_OUT_HANDSET:
+    case SND_DEVICE_OUT_VOICE_HANDSET: /* same acdb id and mixer path */
+        return SPK_GUARD_CLASS_EARPIECE;
+    case SND_DEVICE_OUT_HEADPHONES:
+    case SND_DEVICE_OUT_HEADPHONES_44_1:
+        return SPK_GUARD_CLASS_WIRED;
+    case SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES:
+        return SPK_GUARD_CLASS_COMBO;
+    default:
+        return SPK_GUARD_CLASS_OTHER;
+    }
+}
+
+static const char *spk_guard_class_str(int cls)
+{
+    switch (cls) {
+    case SPK_GUARD_CLASS_STANDBY: return "standby";
+    case SPK_GUARD_CLASS_SPEAKER: return "speaker";
+    case SPK_GUARD_CLASS_EARPIECE: return "earpiece";
+    case SPK_GUARD_CLASS_WIRED: return "wired";
+    case SPK_GUARD_CLASS_COMBO: return "combo";
+    default: return "other";
+    }
+}
+
+/* " reason(cap)" and the like; nothing without a reason. */
+static const char *spk_guard_reason_str(int reason)
+{
+    switch (reason) {
+    case SPK_GUARD_REASON_CAP: return " reason(cap)";
+    case SPK_GUARD_REASON_PROP: return " reason(prop)";
+    case SPK_GUARD_REASON_DEVICE: return " reason(device)";
+    case SPK_GUARD_REASON_ACDB_ID: return " reason(acdb_id)";
+    default: return "";
+    }
+}
+
+/* Speaker and headphones share one buffer: the larger attenuation. */
+static int32_t spk_guard_combo_db(void)
+{
+    return spk_guard_spk_db > spk_guard_hph_db ? spk_guard_spk_db : spk_guard_hph_db;
+}
+
+/*
+ * With the ACDB asked for: the figure of a kind of device, for a cap in
+ * this state. id_ok says that the device (both legs, for the combo) has
+ * the acdb id its figure was checked with. Anything that does not add up
+ * is 60 dB, and *reason says which.
+ */
+static int32_t spk_guard_decide(int cap_state, int cls, bool id_ok, int *reason)
+{
+    int32_t db;
+    int32_t min = 0;
+    bool bad;
+
+    if (cap_state != SPK_GUARD_CAP_OK) {
+        *reason = SPK_GUARD_REASON_CAP;
+        return SPK_GUARD_ACDB_DEFAULT_DB;
+    }
+    switch (cls) {
+    case SPK_GUARD_CLASS_SPEAKER:
+        db = spk_guard_spk_db;
+        bad = spk_guard_spk_bad;
+        min = SPK_GUARD_ACDB_SPK_MIN_DB;
+        break;
+    case SPK_GUARD_CLASS_EARPIECE:
+        db = spk_guard_ear_db;
+        bad = spk_guard_ear_bad;
+        break;
+    case SPK_GUARD_CLASS_WIRED:
+        db = spk_guard_hph_db;
+        bad = spk_guard_hph_bad;
+        break;
+    case SPK_GUARD_CLASS_COMBO:
+        db = spk_guard_combo_db();
+        bad = spk_guard_spk_bad || spk_guard_hph_bad;
+        min = SPK_GUARD_ACDB_SPK_MIN_DB;
+        break;
+    default:
+        *reason = SPK_GUARD_REASON_DEVICE;
+        return SPK_GUARD_ACDB_DEFAULT_DB;
+    }
+    if (!id_ok) {
+        *reason = SPK_GUARD_REASON_ACDB_ID;
+        return SPK_GUARD_ACDB_DEFAULT_DB;
+    }
+    if (bad || db < min || db > SPK_GUARD_MAX_DB) {
+        *reason = SPK_GUARD_REASON_PROP;
+        return SPK_GUARD_ACDB_DEFAULT_DB;
+    }
+    *reason = SPK_GUARD_REASON_NONE;
+    return db;
+}
+
+/*
+ * With the ACDB asked for: kind, acdb id and figure of a snd device. The
+ * combo is checked leg by leg, as its calibration is sent; *acdb_id is
+ * then the id of the speaker leg, or of the headphones leg when that is
+ * the one that does not match. -1 for a device with no figure of its own.
+ */
+static int32_t spk_guard_class_db(int cap_state, snd_device_t snd_device,
+                                  int *cls, int *acdb_id, int *reason)
+{
+    bool id_ok = false;
+
+    *cls = spk_guard_class_of(snd_device);
+    *acdb_id = -1;
+    switch (*cls) {
+    case SPK_GUARD_CLASS_SPEAKER:
+        *acdb_id = platform_get_snd_device_acdb_id(snd_device);
+        id_ok = *acdb_id == SPK_GUARD_ACDB_ID_SPK;
+        break;
+    case SPK_GUARD_CLASS_EARPIECE:
+        *acdb_id = platform_get_snd_device_acdb_id(snd_device);
+        id_ok = *acdb_id == SPK_GUARD_ACDB_ID_EAR;
+        break;
+    case SPK_GUARD_CLASS_WIRED:
+        *acdb_id = platform_get_snd_device_acdb_id(snd_device);
+        id_ok = *acdb_id == SPK_GUARD_ACDB_ID_HPH;
+        break;
+    case SPK_GUARD_CLASS_COMBO:
+        *acdb_id = platform_get_snd_device_acdb_id(SND_DEVICE_OUT_SPEAKER);
+        if (*acdb_id == SPK_GUARD_ACDB_ID_SPK) {
+            const int hph = platform_get_snd_device_acdb_id(SND_DEVICE_OUT_HEADPHONES);
+
+            if (hph == SPK_GUARD_ACDB_ID_HPH)
+                id_ok = true;
+            else
+                *acdb_id = hph;
+        }
+        break;
+    default:
+        break;
+    }
+    return spk_guard_decide(cap_state, *cls, id_ok, reason);
+}
+
+/* "speaker(N) earpiece(N) ..." for the log and the dump of the device. */
+static const char *spk_guard_devices_str(char *buf, size_t len)
+{
+    snprintf(buf, len, "speaker(%d) earpiece(%d) wired(%d) combo(%d) other(%d) first(%d) speaker_min(%d) cap_limit(%d)",
+             spk_guard_spk_db, spk_guard_ear_db, spk_guard_hph_db,
+             spk_guard_combo_db(), SPK_GUARD_ACDB_DEFAULT_DB, spk_guard_req_db,
+             SPK_GUARD_ACDB_SPK_MIN_DB, SPK_GUARD_CAP_MAX_ACDB);
+    return buf;
+}
+
+/* One figure of the boots with the ACDB; not a figure is 60 dB and *bad. */
+static int32_t spk_guard_read_prop(const char *name, int lo, bool *bad)
+{
+    char value[PROPERTY_VALUE_MAX];
+    int v;
+
+    value[0] = '\0';
+    property_get(name, value, "");
+    v = spk_guard_parse_db(value, lo, SPK_GUARD_MAX_DB);
+    *bad = v < 0;
+    if (v < 0) {
+        ALOGE("speaker guard: %s='%s' is not %d..%d, using %d dB", name, value,
+              lo, SPK_GUARD_MAX_DB, SPK_GUARD_ACDB_DEFAULT_DB);
+        return SPK_GUARD_ACDB_DEFAULT_DB;
+    }
+    return v;
 }
 
 /*
@@ -6104,16 +6426,33 @@ static void spk_guard_take(int32_t *db, int32_t *q15, int *cap_state, int *cap_v
 static void spk_guard_init(void)
 {
     const bool acdb = openui_acdb_requested();
-    const char *prop = acdb ? SPK_GUARD_ACDB_PROP : SPK_GUARD_PROP;
-    const int32_t def = acdb ? SPK_GUARD_ACDB_DEFAULT_DB : SPK_GUARD_DEFAULT_DB;
-    int32_t req = property_get_int32(prop, def);
+    int32_t req;
     int32_t db, q15;
     int state, val;
 
-    if (req < 0 || req > SPK_GUARD_MAX_DB) {
-        ALOGE("%s: %s=%d is not 0..%d, using %d dB", __func__, prop,
-              req, SPK_GUARD_MAX_DB, def);
-        req = def;
+    if (acdb) {
+        char old[PROPERTY_VALUE_MAX];
+
+        spk_guard_spk_db = spk_guard_read_prop(SPK_GUARD_ACDB_SPK_PROP,
+                                               SPK_GUARD_ACDB_SPK_MIN_DB,
+                                               &spk_guard_spk_bad);
+        spk_guard_ear_db = spk_guard_read_prop(SPK_GUARD_ACDB_EAR_PROP, 0,
+                                               &spk_guard_ear_bad);
+        spk_guard_hph_db = spk_guard_read_prop(SPK_GUARD_ACDB_HPH_PROP, 0,
+                                               &spk_guard_hph_bad);
+        req = spk_guard_combo_db();
+        if (spk_guard_ear_db > req)
+            req = spk_guard_ear_db;
+        if (property_get(SPK_GUARD_ACDB_OLD_PROP, old, "") > 0)
+            ALOGW("speaker guard: %s is set and is no longer read",
+                  SPK_GUARD_ACDB_OLD_PROP);
+    } else {
+        req = property_get_int32(SPK_GUARD_PROP, SPK_GUARD_DEFAULT_DB);
+        if (req < 0 || req > SPK_GUARD_MAX_DB) {
+            ALOGE("%s: %s=%d is not 0..%d, using %d dB", __func__, SPK_GUARD_PROP,
+                  req, SPK_GUARD_MAX_DB, SPK_GUARD_DEFAULT_DB);
+            req = SPK_GUARD_DEFAULT_DB;
+        }
     }
     spk_guard_req_db = req;
     /* The module may not be loaded yet: then this is the fail safe, and
@@ -6126,6 +6465,12 @@ static void spk_guard_init(void)
           __func__, db, q15, SPK_GUARD_UNITY, spk_guard_acdb_str(),
           spk_guard_cut_str(cut, sizeof(cut)),
           spk_guard_cap_str(capb, sizeof(capb), state, val), req);
+    if (acdb) {
+        char devs[160];
+
+        ALOGI("speaker guard: per device: %s",
+              spk_guard_devices_str(devs, sizeof(devs)));
+    }
 }
 
 /*
@@ -6154,13 +6499,25 @@ static void spk_guard_stream_init(struct stream_out *out)
     out->openui_guard_cap_state = spk_guard_cap_state;
     out->openui_guard_cap_val = spk_guard_cap_val;
     pthread_mutex_unlock(&spk_guard_lock);
+    out->openui_guard_restart = 0;
+    out->openui_guard_class = SPK_GUARD_CLASS_STANDBY;
+    out->openui_guard_snd = SND_DEVICE_NONE;
+    out->openui_guard_acdb_id = -1;
+    out->openui_guard_reason = SPK_GUARD_REASON_NONE;
 }
 
-/* out->lock held, out in standby: the gain of this start. */
+/*
+ * out->lock held, out in standby: the gain of this start. With the ACDB
+ * asked for it is the gain of the first buffer only: no device yet.
+ */
 static void spk_guard_refresh(struct stream_out *out)
 {
     spk_guard_take(&out->openui_guard_db, &out->openui_guard_q15,
                    &out->openui_guard_cap_state, &out->openui_guard_cap_val);
+    out->openui_guard_class = SPK_GUARD_CLASS_STANDBY;
+    out->openui_guard_snd = SND_DEVICE_NONE;
+    out->openui_guard_acdb_id = -1;
+    out->openui_guard_reason = SPK_GUARD_REASON_NONE;
 }
 
 /* With out: what that stream uses. Without: the last figure in force. */
@@ -6170,8 +6527,14 @@ static void spk_guard_dump(int fd, const char *prefix, const struct stream_out *
     int state, val;
     char cut[PROPERTY_VALUE_MAX + 16];
     char capb[40];
+    char tail[160];
+    const bool acdb = openui_acdb_requested();
+    /* With the ACDB a stream has a figure of its own only while it runs. */
+    const bool own = out != NULL &&
+            (!acdb || (!out->standby &&
+                       out->openui_guard_class != SPK_GUARD_CLASS_STANDBY));
 
-    if (out != NULL) {
+    if (own) {
         db = out->openui_guard_db;
         q15 = out->openui_guard_q15;
         state = out->openui_guard_cap_state;
@@ -6184,10 +6547,37 @@ static void spk_guard_dump(int fd, const char *prefix, const struct stream_out *
         val = spk_guard_cap_val;
         pthread_mutex_unlock(&spk_guard_lock);
     }
-    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)%s%s requested(%d)\n",
+    tail[0] = '\0';
+    if (acdb && own)
+        snprintf(tail, sizeof(tail), " class(%s) snd_device(%d: %s) acdb_id(%d)%s",
+                 spk_guard_class_str(out->openui_guard_class),
+                 out->openui_guard_snd,
+                 platform_get_snd_device_name(out->openui_guard_snd),
+                 out->openui_guard_acdb_id,
+                 spk_guard_reason_str(out->openui_guard_reason));
+    else if (acdb && out != NULL)
+        snprintf(tail, sizeof(tail), " class(%s) first(%d)",
+                 spk_guard_class_str(SPK_GUARD_CLASS_STANDBY), db);
+    dprintf(fd, "%sOpenUI speaker guard: every PCM stream attenuated by %d dB (gain %d/%d) acdb(%s)%s%s requested(%d)%s\n",
             prefix, db, q15, SPK_GUARD_UNITY, spk_guard_acdb_str(),
             spk_guard_cut_str(cut, sizeof(cut)),
-            spk_guard_cap_str(capb, sizeof(capb), state, val), spk_guard_req_db);
+            spk_guard_cap_str(capb, sizeof(capb), state, val), spk_guard_req_db,
+            tail);
+}
+
+/* The dump of the device, with the ACDB asked for: the figure of each kind. */
+static void spk_guard_dump_devices(int fd)
+{
+    char devs[160];
+
+    if (!openui_acdb_requested())
+        return;
+    dprintf(fd, "OpenUI speaker guard: per device: %s restarts(%d) route_held(%d) cal_refused(%d)\n",
+            spk_guard_devices_str(devs, sizeof(devs)),
+            android_atomic_acquire_load(&spk_guard_restart_count),
+            android_atomic_acquire_load(&spk_guard_route_held_count),
+            openui_cal_refused_count());
+    dprintf(fd, "OpenUI mixer file: %s\n", openui_mixer_file_name());
 }
 
 /* Formats spk_guard_apply() can scale; keep in step with its switch. */
@@ -6211,26 +6601,175 @@ static bool spk_guard_scalable(audio_format_t format)
  * the buffers of this stream from here on. At unity it says "samples at
  * unity gain" (only reachable with the cap read at 31 or less), never the
  * "not attenuated" of the guards before h4-4v1, which the test scripts
- * take for a broken guard.
+ * take for a broken guard. With the ACDB asked for the line goes on with
+ * the device the figure belongs to, and first_db is what the first buffer
+ * of this start was scaled with (silenced: it was not enough).
  */
-static void spk_guard_log_start(const struct stream_out *out)
+static void spk_guard_log_start(const struct stream_out *out, int32_t first_db,
+                                bool silenced)
 {
     const char *what;
 
     if (!spk_guard_scalable(out->format))
         what = "format cannot be scaled, silenced";
+    else if (silenced)
+        what = "first buffer silenced, samples attenuated";
     else if (out->openui_guard_q15 >= SPK_GUARD_UNITY)
         what = "samples at unity gain";
     else
         what = "samples attenuated";
     char cut[PROPERTY_VALUE_MAX + 16];
     char capb[40];
+    if (openui_acdb_requested()) {
+        ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x) acdb(%s)%s%s class(%s) snd_device(%d: %s) acdb_id(%d) first(%d)%s",
+              out->openui_guard_db, out->openui_guard_q15, SPK_GUARD_UNITY, what,
+              out->usecase, use_case_table[out->usecase], out->format,
+              spk_guard_acdb_str(), spk_guard_cut_str(cut, sizeof(cut)),
+              spk_guard_cap_str(capb, sizeof(capb), out->openui_guard_cap_state,
+                                out->openui_guard_cap_val),
+              spk_guard_class_str(out->openui_guard_class),
+              out->openui_guard_snd,
+              platform_get_snd_device_name(out->openui_guard_snd),
+              out->openui_guard_acdb_id, first_db,
+              spk_guard_reason_str(out->openui_guard_reason));
+        return;
+    }
     ALOGI("speaker guard: stream start: %d dB (gain %d/%d), %s: usecase(%d: %s) format(%#x) acdb(%s)%s%s",
           out->openui_guard_db, out->openui_guard_q15, SPK_GUARD_UNITY, what,
           out->usecase, use_case_table[out->usecase], out->format,
           spk_guard_acdb_str(), spk_guard_cut_str(cut, sizeof(cut)),
           spk_guard_cap_str(capb, sizeof(capb), out->openui_guard_cap_state,
                             out->openui_guard_cap_val));
+}
+
+/* Silence in the format of the stream (unsigned 8 bit rests at 0x80). */
+static void spk_guard_silence(audio_format_t format, void *buffer, size_t bytes)
+{
+    if (buffer != NULL)
+        memset(buffer, format == AUDIO_FORMAT_PCM_8_BIT ? 0x80 : 0, bytes);
+}
+
+/*
+ * out->lock and adev->lock held, the stream has just started and its first
+ * buffer was scaled by spk_guard_apply() with the figure of
+ * spk_guard_refresh(). With the ACDB asked for, the device is known now:
+ * its figure is the one of the stream from here on, and the first buffer
+ * is replaced by silence when that figure is more attenuation than it got.
+ * The device is read as spk_mono_route() reads it; a usecase that is not
+ * there, or is not of this stream, counts as no device (60 dB).
+ */
+static void spk_guard_confirm(struct audio_device *adev, struct stream_out *out,
+                              void *buffer, size_t bytes)
+{
+    const int32_t first_db = out->openui_guard_db;
+    const struct audio_usecase *uc;
+    snd_device_t snd_device = SND_DEVICE_NONE;
+    int32_t db;
+    int cls, acdb_id, reason;
+    bool silenced = false;
+
+    if (!openui_acdb_requested()) {
+        spk_guard_log_start(out, first_db, false);
+        return;
+    }
+    uc = get_usecase_from_list(adev, out->usecase);
+    if (uc != NULL && uc->type == PCM_PLAYBACK && uc->stream.out == out)
+        snd_device = uc->out_snd_device;
+    db = spk_guard_class_db(out->openui_guard_cap_state, snd_device,
+                            &cls, &acdb_id, &reason);
+    if (db > first_db) {
+        spk_guard_silence(out->format, buffer, bytes);
+        silenced = true;
+    }
+    out->openui_guard_db = db;
+    out->openui_guard_q15 = spk_guard_gain(db);
+    out->openui_guard_class = cls;
+    out->openui_guard_snd = snd_device;
+    out->openui_guard_acdb_id = acdb_id;
+    out->openui_guard_reason = reason;
+    spk_guard_log_start(out, first_db, silenced);
+}
+
+/*
+ * adev->lock held, just before the snd device of a usecase is replaced
+ * (check_usecases_codec_backend() and select_devices(); both have closed
+ * its route by then and are about to enable it on the new device). With
+ * the ACDB asked for, a running playback stream whose new device is of
+ * another kind, or has another figure, is marked: enable_audio_route()
+ * then leaves it unrouted and out_write() restarts it. The figures are
+ * compared for a usable cap: only the devices count here. A stream inside
+ * its own start, which may select a device twice, has nothing queued and
+ * is not marked: spk_guard_confirm() reads the device it ends on.
+ */
+static void spk_guard_device_change(const struct audio_usecase *usecase,
+                                    snd_device_t new_snd_device)
+{
+    struct stream_out *out;
+    int old_cls, new_cls, acdb_id, reason;
+    int32_t old_db, new_db;
+
+    if (!openui_acdb_requested() || usecase == NULL ||
+        usecase->type != PCM_PLAYBACK)
+        return;
+    out = usecase->stream.out;
+    if (out == NULL || !out->started ||
+        usecase->out_snd_device == SND_DEVICE_NONE)
+        return;
+    old_db = spk_guard_class_db(SPK_GUARD_CAP_OK, usecase->out_snd_device,
+                                &old_cls, &acdb_id, &reason);
+    new_db = spk_guard_class_db(SPK_GUARD_CAP_OK, new_snd_device,
+                                &new_cls, &acdb_id, &reason);
+    if (old_cls == new_cls && old_db == new_db)
+        return;
+    android_atomic_release_store(1, &out->openui_guard_restart);
+    ALOGW("speaker guard: device change: class(%s -> %s) snd_device(%d: %s -> %d: %s): route held, restart: usecase(%d: %s)",
+          spk_guard_class_str(old_cls), spk_guard_class_str(new_cls),
+          usecase->out_snd_device,
+          platform_get_snd_device_name(usecase->out_snd_device),
+          new_snd_device, platform_get_snd_device_name(new_snd_device),
+          usecase->id, use_case_table[usecase->id]);
+}
+
+/*
+ * adev->lock held, from enable_audio_route(). True for a playback usecase
+ * marked by spk_guard_device_change(): its route stays closed, so that
+ * neither what the stream has queued nor a buffer on its way reaches the
+ * new device at the level of the old one.
+ */
+static bool spk_guard_route_held(const struct audio_usecase *usecase)
+{
+    const struct stream_out *out;
+
+    if (!openui_acdb_requested() || usecase->type != PCM_PLAYBACK)
+        return false;
+    out = usecase->stream.out;
+    if (out == NULL || android_atomic_acquire_load(&out->openui_guard_restart) == 0)
+        return false;
+    android_atomic_inc(&spk_guard_route_held_count);
+    ALOGW("speaker guard: route not enabled, restart pending: usecase(%d: %s)",
+          usecase->id, use_case_table[usecase->id]);
+    return true;
+}
+
+/*
+ * out->lock held, first thing in out_write(), with the ACDB asked for. A
+ * running stream that was marked, or that runs without a device worked
+ * out for it, goes through standby: the write that follows starts it again
+ * and spk_guard_confirm() gives it the figure of the device it has now.
+ */
+static void spk_guard_restart(struct audio_device *adev, struct stream_out *out)
+{
+    if (out->standby ||
+        (android_atomic_acquire_load(&out->openui_guard_restart) == 0 &&
+         out->openui_guard_class != SPK_GUARD_CLASS_STANDBY))
+        return;
+    pthread_mutex_lock(&adev->lock);
+    android_atomic_inc(&spk_guard_restart_count);
+    ALOGW("speaker guard: restart: usecase(%d: %s)",
+          out->usecase, use_case_table[out->usecase]);
+    out_standby_l(&out->stream.common);
+    android_atomic_release_store(0, &out->openui_guard_restart);
+    pthread_mutex_unlock(&adev->lock);
 }
 
 /*
@@ -6375,7 +6914,6 @@ static void spk_guard_apply(int32_t g, audio_format_t format, void *buffer, size
     }
 }
 
-
 #ifdef NO_AUDIO_OUT
 static ssize_t out_write_for_no_output(struct audio_stream_out *stream,
                                        const void *buffer __unused, size_t bytes)
@@ -6415,8 +6953,11 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
      * the samples at their original level. Same in-place write on the
      * caller's buffer as the "muted" case further down. A stream about to
      * leave standby reads the kernel cap again first (h4-4v1): its first
-     * buffer already goes out with the gain of this start.
+     * buffer already goes out with the gain of this start. With the ACDB
+     * asked for, a stream whose device changed under it restarts first.
      */
+    if (openui_acdb_requested())
+        spk_guard_restart(adev, out);
     if (out->standby)
         spk_guard_refresh(out);
     spk_guard_apply(out->openui_guard_q15, out->format, (void *)buffer, bytes);
@@ -6537,9 +7078,10 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         openui_start_ok(out);
         out->started = 1;
         out->last_fifo_valid = false; // we're coming out of standby, last_fifo isn't valid.
-        spk_guard_log_start(out);
+        spk_guard_confirm(adev, out, (void *)buffer, bytes);
 
-        if ((last_known_cal_step != -1) && (adev->platform != NULL)) {
+        if ((last_known_cal_step != -1) && (adev->platform != NULL) &&
+            !openui_acdb_requested()) {
             ALOGD("%s: retry previous failed cal level set", __func__);
             platform_send_gain_dep_cal(adev->platform, last_known_cal_step);
             last_known_cal_step = -1;
@@ -10930,6 +11472,7 @@ static int adev_dump(const audio_hw_device_t *device __unused,
                      int fd)
 {
     spk_guard_dump(fd, "", NULL);
+    spk_guard_dump_devices(fd);
     return 0;
 }
 
