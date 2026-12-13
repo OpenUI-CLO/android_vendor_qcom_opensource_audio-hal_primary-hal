@@ -7244,6 +7244,9 @@ static snd_device_t openui_stereo_derive(struct audio_device *adev,
 {
     const snd_device_t combo = SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO;
 
+    /* the earpiece leg alone is never a device of its own */
+    if (derived == SND_DEVICE_OUT_HANDSET_STEREO)
+        derived = combo;
     if (uc->out_snd_device != combo && derived != combo)
         return derived;
     if (uc->out_snd_device != combo)
@@ -7321,11 +7324,12 @@ static void openui_stereo_start(struct audio_device *adev, struct stream_out *ou
  * out->lock held, first thing in out_write() of a running stream. Never
  * waits for adev->lock: when it is busy, the last answer stands for this
  * buffer, and if that answer was about to change, channel 1 is high-passed
- * anyway (openui_st_unsure). A stream on the wrong device, or with the swap
- * of another rotation, goes through standby; the write that follows starts
- * it again on the device of openui_stereo_check(). At most one restart per
- * second, and not twice in a row for the same answer (a start that cannot
- * give it would otherwise restart forever).
+ * anyway (openui_st_unsure). A stream on the wrong device goes through
+ * standby; the write that follows starts it again on the device of
+ * openui_stereo_check(). Entering: at most one restart per second, and not
+ * twice in a row (a start that cannot give it would otherwise restart
+ * forever). Leaving: at once. A turn from 90 to 270 or back only swaps the
+ * channels.
  */
 static void openui_stereo_follow(struct audio_device *adev, struct stream_out *out)
 {
@@ -7351,17 +7355,29 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
     out->openui_st_reason = openui_stereo_check(adev, out);
     want = out->openui_st_reason == OPENUI_STEREO_OK;
     swap = openui_stereo_swap_for(adev->openui_rotation, out->openui_st_invert);
-    out->openui_st_pending = want != out->openui_st_on ||
-            (want && swap != out->openui_st_dsp.swap);
+    if (want && out->openui_st_on && swap != out->openui_st_dsp.swap) {
+        /* 90 <-> 270: the devices stay, only the channels change sides */
+        out->openui_st_rotation = adev->openui_rotation;
+        openui_stereo_dsp_init(&out->openui_st_dsp, swap,
+                               out->openui_st_trim_db, out->openui_st_delay_ms);
+        ALOGI("OpenUI stereo: swap(%d) rotation(%d): usecase(%d: %s)",
+              swap ? 1 : 0, out->openui_st_rotation,
+              out->usecase, use_case_table[out->usecase]);
+    }
+    out->openui_st_pending = want != out->openui_st_on;
     if (!out->openui_st_pending) {
         out->openui_st_last_want = -1;
         pthread_mutex_unlock(&adev->lock);
         return;
     }
     now = openui_boottime_ns();
-    if (out->openui_st_last_want == (want ? 1 : 0) ||
-        (out->openui_st_restart_ns != 0 &&
-         now - out->openui_st_restart_ns < OPENUI_STEREO_RESTART_GAP_NS)) {
+    /*
+     * Only entering waits. Leaving is the safe side and cannot loop: a start
+     * that is not allowed never lands on the combination.
+     */
+    if (want && (out->openui_st_last_want == 1 ||
+                 (out->openui_st_restart_ns != 0 &&
+                  now - out->openui_st_restart_ns < OPENUI_STEREO_RESTART_GAP_NS))) {
         pthread_mutex_unlock(&adev->lock);
         return;
     }
@@ -7383,7 +7399,8 @@ static void openui_stereo_apply(struct stream_out *out, void *buffer, size_t byt
 
     if (!spk_mono_format(out))
         return;
-    if (out->openui_st_on)
+    /* openui_mono_snd: a later look than openui_st_on when the follow could not look */
+    if (out->openui_st_on && out->openui_mono_snd == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO)
         openui_stereo_process(&out->openui_st_dsp, (int16_t *)buffer, frames);
     else if (out->openui_st_unsure)
         openui_stereo_filter_only(&out->openui_st_dsp, (int16_t *)buffer, frames);
