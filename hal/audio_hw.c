@@ -7166,7 +7166,14 @@ static int openui_stereo_check(struct audio_device *adev, struct stream_out *out
 
     memset(&in, 0, sizeof(in));
     in.prop = property_get_bool(OPENUI_STEREO_PROP, false);
+    if (!in.prop) {
+        /* turning the property off clears a failure; nothing else to look at */
+        adev->openui_st_failed = false;
+        return openui_stereo_decide(&in);
+    }
     in.acdb = openui_acdb_requested();
+    in.config_ok = openui_stereo_config_loaded();
+    in.failed = adev->openui_st_failed;
     in.mode_normal = adev->mode == AUDIO_MODE_NORMAL;
     in.call = voice_is_in_call_or_call_screen(adev);
     in.voip = voice_extn_compress_voip_is_active(adev);
@@ -7392,6 +7399,21 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
     pthread_mutex_unlock(&adev->lock);
 }
 
+/*
+ * out->lock and adev->lock held: a start that stereo was allowed for, or a
+ * write on the combination, failed. Stereo stays off until the property is
+ * seen off or the HAL starts again, so that a combination that cannot run
+ * does not restart the stream forever.
+ */
+static void openui_stereo_failed(struct audio_device *adev, struct stream_out *out,
+                                 const char *what, int ret)
+{
+    if (!adev->openui_st_failed)
+        ALOGE("OpenUI stereo: %s failed (%d): off until the property is set off: usecase(%d: %s)",
+              what, ret, out->usecase, use_case_table[out->usecase]);
+    adev->openui_st_failed = true;
+}
+
 /* out->lock held, after the guard and the mono downmix. */
 static void openui_stereo_apply(struct stream_out *out, void *buffer, size_t bytes)
 {
@@ -7419,11 +7441,12 @@ static void openui_stereo_dump(int fd, const char *prefix, const struct stream_o
 
 static void openui_stereo_dump_device(int fd, const struct audio_device *adev)
 {
-    dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld)\n",
+    dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld) failed(%d) config(%d)\n",
             property_get_bool(OPENUI_STEREO_PROP, false) ? 1 : 0, adev->openui_rotation,
             adev->screen_off ? 1 : 0, (int)adev->mode,
             (long long)openui_stereo_wait_left_ms(openui_boottime_ns(),
-                                                  adev->openui_call_end_ns));
+                                                  adev->openui_call_end_ns),
+            adev->openui_st_failed ? 1 : 0, openui_stereo_config_loaded() ? 1 : 0);
 }
 
 
@@ -7586,6 +7609,9 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         /* ToDo: If use case is compress offload should return 0 */
         if (ret != 0) {
             openui_start_failed(out, ret);
+            /* OpenUI stereo: it may have been the combination that failed */
+            if (openui_stereo_check(adev, out) == OPENUI_STEREO_OK)
+                openui_stereo_failed(adev, out, "stream start", ret);
             out->standby = true;
             pthread_mutex_unlock(&adev->lock);
             goto exit;
@@ -7876,6 +7902,12 @@ exit:
     update_frames_written(out, bytes);
     if (-ENETRESET == ret) {
         out->card_status = CARD_STATUS_OFFLINE;
+    }
+    /* OpenUI stereo: a running stream on the combination could not write */
+    if (ret != 0 && !out->standby && out->openui_st_on) {
+        pthread_mutex_lock(&adev->lock);
+        openui_stereo_failed(adev, out, "write", (int)ret);
+        pthread_mutex_unlock(&adev->lock);
     }
     pthread_mutex_unlock(&out->lock);
 

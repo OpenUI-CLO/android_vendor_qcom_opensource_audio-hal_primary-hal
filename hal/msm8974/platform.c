@@ -10736,6 +10736,13 @@ done:
     return hw_interface_name;
 }
 
+/* OpenUI: no back end interface set in code: only the XML gives them. */
+bool openui_stereo_config_loaded(void)
+{
+    return hw_interface_table[SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO] != NULL &&
+           hw_interface_table[SND_DEVICE_OUT_HANDSET_STEREO] != NULL;
+}
+
 int platform_get_snd_device_backend_index(snd_device_t device)
 {
     int i, be_dai_id;

@@ -792,6 +792,7 @@ struct audio_device {
     /* OpenUI: stereo on the speaker and the earpiece. Under adev->lock. */
     int openui_rotation;          /* -1 unknown, else the last "rotation=" value */
     int64_t openui_call_end_ns;   /* CLOCK_BOOTTIME of the last call/VoIP/mode end */
+    bool openui_st_failed;        /* a start or write on the combination failed */
 };
 
 struct audio_patch_record {
@@ -857,6 +858,12 @@ void openui_stereo_call_ended(struct audio_device *adev);
  * already there (a running stream enters only through a restart).
  */
 bool openui_stereo_wanted(struct audio_device *adev, struct stream_out *out);
+
+/*
+ * OpenUI: true when the platform info XML gave a back end interface to both
+ * stereo devices, so that their paths and routes were installed with it.
+ */
+bool openui_stereo_config_loaded(void);
 
 bool audio_is_true_native_stream_active(struct audio_device *adev);
 

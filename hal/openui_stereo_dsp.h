@@ -36,7 +36,9 @@ enum {
     OPENUI_STEREO_OK = 0,
     OPENUI_STEREO_PROP,      /* persist.vendor.openui.stereo_ear is not true */
     OPENUI_STEREO_ACDB,      /* a boot with the ACDB */
-    OPENUI_STEREO_MODE,      /* audio mode is not NORMAL */
+    OPENUI_STEREO_CONFIG,    /* the platform info XML lacks the stereo devices */
+    OPENUI_STEREO_FAILED,    /* a start or write on the combination failed */
+    OPENUI_STEREO_MODE,     /* audio mode is not NORMAL */
     OPENUI_STEREO_CALL,      /* voice call or call screen */
     OPENUI_STEREO_VOIP,      /* a VoIP usecase */
     OPENUI_STEREO_CAPTURE,   /* an active capture */
@@ -57,6 +59,8 @@ static inline const char *openui_stereo_reason_str(int reason)
     case OPENUI_STEREO_OK: return "ok";
     case OPENUI_STEREO_PROP: return "prop";
     case OPENUI_STEREO_ACDB: return "acdb";
+    case OPENUI_STEREO_CONFIG: return "config";
+    case OPENUI_STEREO_FAILED: return "failed";
     case OPENUI_STEREO_MODE: return "mode";
     case OPENUI_STEREO_CALL: return "call";
     case OPENUI_STEREO_VOIP: return "voip";
@@ -76,6 +80,8 @@ static inline const char *openui_stereo_reason_str(int reason)
 struct openui_stereo_in {
     bool prop;
     bool acdb;
+    bool config_ok;         /* both stereo devices have a back end interface */
+    bool failed;            /* the combination failed since the property was set */
     bool mode_normal;
     bool call;
     bool voip;
@@ -109,6 +115,10 @@ static inline int openui_stereo_decide(const struct openui_stereo_in *in)
         return OPENUI_STEREO_PROP;
     if (in->acdb)
         return OPENUI_STEREO_ACDB;
+    if (!in->config_ok)
+        return OPENUI_STEREO_CONFIG;
+    if (in->failed)
+        return OPENUI_STEREO_FAILED;
     if (!in->mode_normal)
         return OPENUI_STEREO_MODE;
     if (in->call)
