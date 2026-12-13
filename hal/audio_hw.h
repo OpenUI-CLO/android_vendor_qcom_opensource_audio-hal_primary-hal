@@ -400,6 +400,13 @@ struct stream_out {
     int32_t openui_guard_q15;
     int openui_guard_cap_state;
     int openui_guard_cap_val;
+    /* OpenUI: with the ACDB asked for, the device the figure above was
+     * worked out for when the stream started (spk_guard_confirm()). Under
+     * out->lock. */
+    int openui_guard_class;
+    snd_device_t openui_guard_snd;
+    int openui_guard_acdb_id;
+    int openui_guard_reason;
     /* OpenUI: mono downmix for the speaker (spk_mono_apply() in
      * out_write()). Under out->lock. */
     bool openui_mono_on;            /* the property, read at every start */
