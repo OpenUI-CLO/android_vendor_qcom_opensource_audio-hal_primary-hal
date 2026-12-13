@@ -36,6 +36,7 @@
 #include <log/log.h>
 #include <cutils/properties.h>
 #include <cutils/str_parms.h>
+#include <cutils/atomic.h>
 #include <audio_hw.h>
 #include <platform_api.h>
 #include <pthread.h>
@@ -3742,6 +3743,18 @@ void *platform_init(struct audio_device *adev)
     log_utils_init();
 #endif
 acdb_init_fail:
+    /*
+     * OpenUI: the loader is initialised (or was given up). The entry points
+     * that take or return calibration from outside, or load the files
+     * again, are not kept: see openui_refuse_cal_key(). The ones the HAL
+     * calls on its own (send, voice, gain dependent) stay.
+     */
+    my_data->acdb_set_audio_cal = NULL;
+    my_data->acdb_get_audio_cal = NULL;
+    my_data->acdb_reload = NULL;
+    my_data->acdb_reload_v2 = NULL;
+    my_data->acdb_reload_vocvoltable = NULL;
+    ALOGI("OpenUI: calibration entry points closed: set(off) get(off) reload(off) reload_v2(off) vocvoltable(off)");
 
 
     /*
@@ -8120,6 +8133,32 @@ static int parse_audiocal_cfg(struct str_parms *parms, acdb_audio_cal_cfg_t *cal
     return ret;
 }
 
+/*
+ * OpenUI: calibration is not taken from, or handed to, the clients of the
+ * audio service. What the ADSP runs after the speaker guard comes from the
+ * .acdb files of the image alone: "cal_data" would let any caller of
+ * setParameters push its own, "reload_acdb" load files from a path of its
+ * choice and "volume_boost" swap the voice volume table. The keys are
+ * dropped before anything reads them, and platform_init() forgets the entry
+ * points of the loader they would have reached.
+ */
+static volatile int32_t openui_cal_refused;
+
+int openui_cal_refused_count(void)
+{
+    return android_atomic_acquire_load(&openui_cal_refused);
+}
+
+static bool openui_refuse_cal_key(struct str_parms *parms, const char *key)
+{
+    if (parms == NULL || !str_parms_has_key(parms, key))
+        return false;
+    ALOGE("OpenUI: calibration through setParameters refused: key(%s)", key);
+    str_parms_del(parms, key);
+    android_atomic_inc(&openui_cal_refused);
+    return true;
+}
+
 static void set_audiocal(void *platform, struct str_parms *parms, char *value, int len) {
     struct platform_data *my_data = (struct platform_data *)platform;
     struct stream_out out;
@@ -8389,11 +8428,17 @@ int platform_set_parameters(void *platform, struct str_parms *parms)
     char *value=NULL;
     int len;
     int ret = 0, err;
-    char *kv_pairs = str_parms_to_str(parms);
+    char *kv_pairs = NULL;
     struct listnode *node;
     struct meta_key_list *key_info;
     int key = 0;
 
+    /* OpenUI: first thing, whoever the caller is. */
+    openui_refuse_cal_key(parms, AUDIO_PARAMETER_KEY_AUD_CALDATA);
+    openui_refuse_cal_key(parms, AUDIO_PARAMETER_KEY_RELOAD_ACDB);
+    openui_refuse_cal_key(parms, AUDIO_PARAMETER_KEY_VOLUME_BOOST);
+
+    kv_pairs = str_parms_to_str(parms);
     if(kv_pairs == NULL) {
         ret = -ENOMEM;
         ALOGE("[%s] key-value pair is NULL",__func__);
@@ -8735,6 +8780,12 @@ static void get_audiocal(void *platform, void *keys, void *pReply) {
 
     // init cal
     memset(&cal, 0, sizeof(acdb_audio_cal_cfg_t));
+
+    /* OpenUI: no calibration is read back either; answered as a failure. */
+    if (openui_refuse_cal_key(query, AUDIO_PARAMETER_KEY_AUD_CALDATA)) {
+        ret = -EPERM;
+        goto done_key_audcal;
+    }
 
     err = str_parms_get_str(query, AUDIO_PARAMETER_KEY_AUD_CALDATA, value, sizeof(value));
     if (err >= 0) {

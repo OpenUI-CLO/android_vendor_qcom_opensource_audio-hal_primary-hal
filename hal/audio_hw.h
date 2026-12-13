@@ -806,6 +806,12 @@ bool openui_acdb_requested(void);
 const char *openui_acdb_cut_requested(void);
 void openui_acdb_cut_result(bool in_force);
 
+/*
+ * OpenUI: how many calibration requests through setParameters and
+ * getParameters were refused (platform_set_parameters(), get_audiocal()).
+ */
+int openui_cal_refused_count(void);
+
 bool audio_is_true_native_stream_active(struct audio_device *adev);
 
 bool audio_is_dsd_native_stream_active(struct audio_device *adev);
