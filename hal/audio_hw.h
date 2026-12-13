@@ -774,6 +774,9 @@ struct audio_device {
     Hashmap *io_streams_map;
     bool a2dp_started;
     bool ha_proxy_enable;
+    /* OpenUI: stereo on the speaker and the earpiece. Under adev->lock. */
+    int openui_rotation;          /* -1 unknown, else the last "rotation=" value */
+    int64_t openui_call_end_ns;   /* CLOCK_BOOTTIME of the last call/VoIP/mode end */
 };
 
 struct audio_patch_record {
@@ -824,6 +827,13 @@ int openui_cal_refused_count(void);
 
 /* OpenUI: the mixer paths file platform_init() loaded; "" before that. */
 const char *openui_mixer_file_name(void);
+
+/*
+ * OpenUI: stereo on the speaker and the earpiece stays off for
+ * OPENUI_STEREO_WAIT_MS after a voice call, a VoIP usecase or a mode other
+ * than NORMAL ends; this stamps that moment. adev->lock held.
+ */
+void openui_stereo_call_ended(struct audio_device *adev);
 
 bool audio_is_true_native_stream_active(struct audio_device *adev);
 

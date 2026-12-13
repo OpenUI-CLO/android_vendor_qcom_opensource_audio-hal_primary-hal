@@ -685,6 +685,8 @@ static int voip_stop_call(struct audio_device *adev)
 
         list_remove(&uc_info->list);
         free(uc_info);
+        /* OpenUI: end of VoIP for the stereo mode wait */
+        openui_stereo_call_ended(adev);
 
         // restore device for other active usecases
         list_for_each(node, &adev->usecase_list) {

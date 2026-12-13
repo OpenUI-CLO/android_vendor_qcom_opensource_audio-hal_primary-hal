@@ -205,6 +205,8 @@ int voice_stop_usecase(struct audio_device *adev, audio_usecase_t usecase_id)
 
     list_remove(&uc_info->list);
     free(uc_info);
+    /* OpenUI: end of a call for the stereo mode wait */
+    openui_stereo_call_ended(adev);
 
     ALOGD("%s: exit: status(%d)", __func__, ret);
     return ret;

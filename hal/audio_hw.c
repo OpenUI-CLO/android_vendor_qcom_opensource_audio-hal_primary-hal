@@ -3159,6 +3159,9 @@ static int stop_input_stream(struct stream_in *in)
 
     list_remove(&uc_info->list);
     free(uc_info);
+    /* OpenUI: end of VoIP for the stereo mode wait */
+    if (in->usecase == USECASE_AUDIO_RECORD_VOIP)
+        openui_stereo_call_ended(adev);
 
     if (priority_in == in) {
         priority_in = get_priority_input(adev);
@@ -3754,6 +3757,9 @@ static int stop_output_stream(struct stream_out *out)
     list_remove(&uc_info->list);
     /* OpenUI: the next start works out the device again. */
     android_atomic_release_store(0, &out->openui_guard_restart);
+    /* OpenUI: end of VoIP for the stereo mode wait */
+    if (out->usecase == USECASE_AUDIO_PLAYBACK_VOIP)
+        openui_stereo_call_ended(adev);
     out->started = 0;
     if (is_offload_usecase(out->usecase) &&
         (audio_extn_passthru_is_passthrough_stream(out))) {
@@ -7079,6 +7085,23 @@ static void spk_mono_apply(void *buffer, size_t bytes)
     }
 }
 
+/*
+ * OpenUI stereo on the speaker and the call earpiece: device state.
+ * CLOCK_BOOTTIME, so that the wait after a call also counts in suspend.
+ */
+static int64_t openui_boottime_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+void openui_stereo_call_ended(struct audio_device *adev)
+{
+    adev->openui_call_end_ns = openui_boottime_ns();
+}
+
 
 #ifdef NO_AUDIO_OUT
 static ssize_t out_write_for_no_output(struct audio_stream_out *stream,
@@ -10210,8 +10233,14 @@ static int adev_set_parameters(struct audio_hw_device *dev, const char *kvpairs)
             //   - set rotation and cache the rotation value
             adev->camera_orientation =
                 (adev->camera_orientation & ~CAMERA_ROTATION_MASK) | camera_rotation;
-            if (!audio_extn_is_maxx_audio_enabled())
-                platform_check_and_set_swap_lr_channels(adev, reverse_speakers);
+            /*
+             * OpenUI: no ADSP "Swap channel": it acts on every active COPP,
+             * so it would also swap the earpiece leg of the stereo mode, and
+             * the single speaker has nothing to swap. The stereo mode swaps
+             * in out_write() from the rotation kept here.
+             */
+            adev->openui_rotation = val;
+            (void)reverse_speakers;
         }
     }
 
@@ -10492,6 +10521,9 @@ static int adev_set_mode(struct audio_hw_device *dev, audio_mode_t mode)
         ALOGD("%s: mode %d , prev_mode %d \n", __func__, mode , adev->mode);
         adev->prev_mode = adev->mode; /* prev_mode is kept to handle voip concurrency*/
         adev->mode = mode;
+        /* OpenUI: back to NORMAL: the stereo mode waits from here. */
+        if (mode == AUDIO_MODE_NORMAL)
+            openui_stereo_call_ended(adev);
         if (mode == AUDIO_MODE_CALL_SCREEN) {
             adev->current_call_output = adev->primary_output;
             voice_start_call(adev);
@@ -12140,6 +12172,9 @@ static int adev_open(const hw_module_t *module, const char *name,
     adev->mic_break_enabled = property_get_bool("vendor.audio.mic_break", false);
 
     adev->camera_orientation = CAMERA_DEFAULT;
+    /* OpenUI: rotation unknown, and no stereo in the first seconds */
+    adev->openui_rotation = -1;
+    openui_stereo_call_ended(adev);
 
     if (property_get("vendor.audio_hal.period_multiplier",value,NULL) > 0) {
         af_period_multiplier = atoi(value);
