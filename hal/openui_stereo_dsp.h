@@ -1,0 +1,337 @@
+/*
+ * OpenUI: optional stereo on the speaker (bottom) and the call earpiece
+ * (top). The pure parts, with no HAL state, so that they can also be built
+ * and tested on a host:
+ *  - when stereo is allowed (openui_stereo_decide()), from a plain set of
+ *    inputs that audio_hw.c gathers under adev->lock;
+ *  - the per-sample work on a 16 bit stereo buffer (openui_stereo_process()):
+ *    L/R swap, a 4th order Butterworth high-pass at 500 Hz on the earpiece
+ *    channel, the earpiece trim, an optional delay of either channel and
+ *    saturation to 16 bits.
+ * Frame layout on the combined device: frame[0] goes to the speaker (slot 0,
+ * the only one the amplifier plays), frame[1] to the earpiece (RX1).
+ */
+#ifndef OPENUI_STEREO_DSP_H
+#define OPENUI_STEREO_DSP_H
+
+#include <errno.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define OPENUI_STEREO_PI 3.14159265358979323846
+#define OPENUI_STEREO_RATE 48000
+#define OPENUI_STEREO_WAIT_MS 5000
+#define OPENUI_STEREO_HPF_HZ 500.0
+#define OPENUI_STEREO_TRIM_DEFAULT_DB 12
+#define OPENUI_STEREO_TRIM_MAX_DB 40
+#define OPENUI_STEREO_DELAY_MAX_MS 10
+#define OPENUI_STEREO_RING (OPENUI_STEREO_DELAY_MAX_MS * OPENUI_STEREO_RATE / 1000)
+
+/* Why stereo is off: the first condition that failed, in this order. */
+enum {
+    OPENUI_STEREO_OK = 0,
+    OPENUI_STEREO_PROP,      /* persist.vendor.openui.stereo_ear is not true */
+    OPENUI_STEREO_ACDB,      /* a boot with the ACDB */
+    OPENUI_STEREO_MODE,      /* audio mode is not NORMAL */
+    OPENUI_STEREO_CALL,      /* voice call or call screen */
+    OPENUI_STEREO_VOIP,      /* a VoIP usecase */
+    OPENUI_STEREO_CAPTURE,   /* an active capture */
+    OPENUI_STEREO_ROTATION,  /* rotation unknown, 0 or 180 */
+    OPENUI_STEREO_SCREEN,    /* screen off: the rotation is not followed */
+    OPENUI_STEREO_WAIT,      /* less than OPENUI_STEREO_WAIT_MS after a call */
+    OPENUI_STEREO_USECASE,   /* not a deep buffer / low latency PCM stream, or another kind of usecase is active */
+    OPENUI_STEREO_FORMAT,    /* not 16 bit stereo PCM at 48 kHz */
+    OPENUI_STEREO_DEVICE,    /* a playback stream not on the speaker alone */
+    /* only for the logs and the dump */
+    OPENUI_STEREO_PENDING,   /* allowed, the stream has not moved yet */
+    OPENUI_STEREO_STANDBY,
+};
+
+static inline const char *openui_stereo_reason_str(int reason)
+{
+    switch (reason) {
+    case OPENUI_STEREO_OK: return "ok";
+    case OPENUI_STEREO_PROP: return "prop";
+    case OPENUI_STEREO_ACDB: return "acdb";
+    case OPENUI_STEREO_MODE: return "mode";
+    case OPENUI_STEREO_CALL: return "call";
+    case OPENUI_STEREO_VOIP: return "voip";
+    case OPENUI_STEREO_CAPTURE: return "capture";
+    case OPENUI_STEREO_ROTATION: return "rotation";
+    case OPENUI_STEREO_SCREEN: return "screen";
+    case OPENUI_STEREO_WAIT: return "wait";
+    case OPENUI_STEREO_USECASE: return "usecase";
+    case OPENUI_STEREO_FORMAT: return "format";
+    case OPENUI_STEREO_DEVICE: return "device";
+    case OPENUI_STEREO_PENDING: return "pending";
+    case OPENUI_STEREO_STANDBY: return "standby";
+    default: return "unknown";
+    }
+}
+
+struct openui_stereo_in {
+    bool prop;
+    bool acdb;
+    bool mode_normal;
+    bool call;
+    bool voip;
+    bool capture;
+    int rotation;           /* -1 unknown, else 0/90/180/270 */
+    bool screen_off;
+    int64_t now_ns;         /* CLOCK_BOOTTIME */
+    int64_t call_end_ns;    /* CLOCK_BOOTTIME of the last call, VoIP or mode end */
+    bool usecase_ok;
+    bool pcm16_stereo;
+    uint32_t sample_rate;
+    bool device_ok;
+};
+
+/* Milliseconds still to wait after the last call end; 0 when none. */
+static inline int64_t openui_stereo_wait_left_ms(int64_t now_ns, int64_t call_end_ns)
+{
+    const int64_t wait_ns = (int64_t)OPENUI_STEREO_WAIT_MS * 1000000LL;
+    const int64_t elapsed = now_ns - call_end_ns;
+
+    if (elapsed < 0)
+        return OPENUI_STEREO_WAIT_MS;
+    if (elapsed >= wait_ns)
+        return 0;
+    return (wait_ns - elapsed + 999999LL) / 1000000LL;
+}
+
+static inline int openui_stereo_decide(const struct openui_stereo_in *in)
+{
+    if (!in->prop)
+        return OPENUI_STEREO_PROP;
+    if (in->acdb)
+        return OPENUI_STEREO_ACDB;
+    if (!in->mode_normal)
+        return OPENUI_STEREO_MODE;
+    if (in->call)
+        return OPENUI_STEREO_CALL;
+    if (in->voip)
+        return OPENUI_STEREO_VOIP;
+    if (in->capture)
+        return OPENUI_STEREO_CAPTURE;
+    if (in->rotation != 90 && in->rotation != 270)
+        return OPENUI_STEREO_ROTATION;
+    if (in->screen_off)
+        return OPENUI_STEREO_SCREEN;
+    if (openui_stereo_wait_left_ms(in->now_ns, in->call_end_ns) > 0)
+        return OPENUI_STEREO_WAIT;
+    if (!in->usecase_ok)
+        return OPENUI_STEREO_USECASE;
+    if (!in->pcm16_stereo || in->sample_rate != OPENUI_STEREO_RATE)
+        return OPENUI_STEREO_FORMAT;
+    if (!in->device_ok)
+        return OPENUI_STEREO_DEVICE;
+    return OPENUI_STEREO_OK;
+}
+
+/*
+ * 270: the earpiece is on the right, ch0 (L) to the speaker, ch1 (R) to the
+ * earpiece. 90: the other way round. invert flips both.
+ */
+static inline bool openui_stereo_swap_for(int rotation, bool invert)
+{
+    if (rotation == 90)
+        return !invert;
+    if (rotation == 270)
+        return invert;
+    return false;
+}
+
+/*
+ * A property value: missing or empty gives dflt, anything that is not a
+ * whole decimal number in lo..hi gives bad.
+ */
+static inline int openui_stereo_parse_int(const char *s, int lo, int hi, int dflt, int bad)
+{
+    char *end = NULL;
+    long v;
+
+    if (s == NULL || s[0] == '\0')
+        return dflt;
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < lo || v > hi)
+        return bad;
+    return (int)v;
+}
+
+/* Out of range or unparsable: the quietest. */
+static inline int openui_stereo_parse_trim(const char *s)
+{
+    return openui_stereo_parse_int(s, 0, OPENUI_STEREO_TRIM_MAX_DB,
+                                   OPENUI_STEREO_TRIM_DEFAULT_DB,
+                                   OPENUI_STEREO_TRIM_MAX_DB);
+}
+
+/* Out of range or unparsable: no delay. */
+static inline int openui_stereo_parse_delay(const char *s)
+{
+    return openui_stereo_parse_int(s, -OPENUI_STEREO_DELAY_MAX_MS,
+                                   OPENUI_STEREO_DELAY_MAX_MS, 0, 0);
+}
+
+/* One biquad section, transposed direct form II in double precision. */
+struct openui_stereo_biquad {
+    double b0, b1, b2, a1, a2;
+    double s1, s2;
+};
+
+struct openui_stereo_dsp {
+    struct openui_stereo_biquad hpf[2];
+    int32_t trim_q15;       /* earpiece gain, 32768 = 0 dB */
+    int delay;              /* frames: > 0 the earpiece later, < 0 the speaker later */
+    int ring_len;
+    int ring_pos;
+    bool swap;
+    int16_t ring[OPENUI_STEREO_RING];
+};
+
+/* High-pass section (bilinear, prewarped at fc), normalised by a0. */
+static inline void openui_stereo_hpf_design(struct openui_stereo_biquad *bq,
+                                            double fs, double fc, double q)
+{
+    const double w0 = 2.0 * OPENUI_STEREO_PI * fc / fs;
+    const double c = cos(w0);
+    const double alpha = sin(w0) / (2.0 * q);
+    const double a0 = 1.0 + alpha;
+
+    bq->b0 = (1.0 + c) / 2.0 / a0;
+    bq->b1 = -(1.0 + c) / a0;
+    bq->b2 = bq->b0;
+    bq->a1 = -2.0 * c / a0;
+    bq->a2 = (1.0 - alpha) / a0;
+    bq->s1 = 0.0;
+    bq->s2 = 0.0;
+}
+
+static inline double openui_stereo_biquad_run(struct openui_stereo_biquad *bq, double x)
+{
+    const double y = bq->b0 * x + bq->s1;
+
+    bq->s1 = bq->b1 * x - bq->a1 * y + bq->s2;
+    bq->s2 = bq->b2 * x - bq->a2 * y;
+    return y;
+}
+
+/* 4th order Butterworth: Q = 1/(2cos(pi/8)) then 1/(2cos(3pi/8)). */
+static inline double openui_stereo_hpf_run(struct openui_stereo_dsp *d, double x)
+{
+    return openui_stereo_biquad_run(&d->hpf[1], openui_stereo_biquad_run(&d->hpf[0], x));
+}
+
+/* Clears the filter state and the delay line; the settings stay. */
+static inline void openui_stereo_dsp_reset(struct openui_stereo_dsp *d)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        d->hpf[i].s1 = 0.0;
+        d->hpf[i].s2 = 0.0;
+    }
+    d->ring_pos = 0;
+    memset(d->ring, 0, sizeof(d->ring));
+}
+
+static inline void openui_stereo_dsp_init(struct openui_stereo_dsp *d, bool swap,
+                                          int trim_db, int delay_ms)
+{
+    if (trim_db < 0 || trim_db > OPENUI_STEREO_TRIM_MAX_DB)
+        trim_db = OPENUI_STEREO_TRIM_MAX_DB;
+    if (delay_ms < -OPENUI_STEREO_DELAY_MAX_MS || delay_ms > OPENUI_STEREO_DELAY_MAX_MS)
+        delay_ms = 0;
+    openui_stereo_hpf_design(&d->hpf[0], OPENUI_STEREO_RATE, OPENUI_STEREO_HPF_HZ,
+                             1.0 / (2.0 * cos(OPENUI_STEREO_PI / 8.0)));
+    openui_stereo_hpf_design(&d->hpf[1], OPENUI_STEREO_RATE, OPENUI_STEREO_HPF_HZ,
+                             1.0 / (2.0 * cos(3.0 * OPENUI_STEREO_PI / 8.0)));
+    d->trim_q15 = (int32_t)lround(32768.0 * pow(10.0, -(double)trim_db / 20.0));
+    d->delay = delay_ms * (OPENUI_STEREO_RATE / 1000);
+    d->ring_len = d->delay < 0 ? -d->delay : d->delay;
+    d->swap = swap;
+    openui_stereo_dsp_reset(d);
+}
+
+static inline int16_t openui_stereo_sat16(double v)
+{
+    if (v >= 32767.0)
+        return 32767;
+    if (v <= -32768.0)
+        return -32768;
+    return (int16_t)(v >= 0.0 ? v + 0.5 : v - 0.5);
+}
+
+/* A delay of exactly ring_len frames (none when ring_len is 0). */
+static inline int16_t openui_stereo_delay_run(struct openui_stereo_dsp *d, int16_t x)
+{
+    int16_t y;
+
+    if (d->ring_len <= 0)
+        return x;
+    y = d->ring[d->ring_pos];
+    d->ring[d->ring_pos] = x;
+    if (++d->ring_pos >= d->ring_len)
+        d->ring_pos = 0;
+    return y;
+}
+
+/* The earpiece sample: high-pass, then the trim, saturated. */
+static inline int16_t openui_stereo_ear(struct openui_stereo_dsp *d, int16_t x)
+{
+    return openui_stereo_sat16(openui_stereo_hpf_run(d, (double)x) *
+                               (double)d->trim_q15 / 32768.0);
+}
+
+/* Long silence would leave the filter state subnormal. */
+static inline void openui_stereo_flush_tiny(struct openui_stereo_dsp *d)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        if (fabs(d->hpf[i].s1) < 1e-20)
+            d->hpf[i].s1 = 0.0;
+        if (fabs(d->hpf[i].s2) < 1e-20)
+            d->hpf[i].s2 = 0.0;
+    }
+}
+
+/* 16 bit stereo, in place, whole frames. */
+static inline void openui_stereo_process(struct openui_stereo_dsp *d, int16_t *p, size_t frames)
+{
+    size_t i;
+
+    if (p == NULL)
+        return;
+    for (i = 0; i < frames; i++, p += 2) {
+        int16_t spk = d->swap ? p[1] : p[0];
+        int16_t ear = openui_stereo_ear(d, d->swap ? p[0] : p[1]);
+
+        if (d->delay > 0)
+            ear = openui_stereo_delay_run(d, ear);
+        else if (d->delay < 0)
+            spk = openui_stereo_delay_run(d, spk);
+        p[0] = spk;
+        p[1] = ear;
+    }
+    openui_stereo_flush_tiny(d);
+}
+
+/* Fail safe: channel 1 high-passed and trimmed, channel 0 left as it is. */
+static inline void openui_stereo_filter_only(struct openui_stereo_dsp *d, int16_t *p, size_t frames)
+{
+    size_t i;
+
+    if (p == NULL)
+        return;
+    for (i = 0; i < frames; i++, p += 2)
+        p[1] = openui_stereo_ear(d, p[1]);
+    openui_stereo_flush_tiny(d);
+}
+
+#endif /* OPENUI_STEREO_DSP_H */
