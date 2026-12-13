@@ -3528,7 +3528,8 @@ void *platform_init(struct audio_device *adev)
          * OpenUI: a boot that asks for the ACDB takes the file without the
          * capture gain of ours, <base>_<card>_acdb.xml: the calibration
          * brings its own. Chosen on what was asked for, before the loader
-         * is opened. Without that file, the usual one.
+         * is opened. Without that file, the usual one. If the ACDB is not
+         * initialised after all, acdb_init_fail goes back to the usual one.
          */
         if (openui_acdb_requested()) {
             char openui_name[MIXER_PATH_MAX_LENGTH];
@@ -3773,8 +3774,32 @@ void *platform_init(struct audio_device *adev)
     log_utils_init();
 #endif
 acdb_init_fail:
-    if (openui_mixer_acdb && !my_data->is_acdb_initialized)
-        ALOGE("OpenUI: ACDB asked for but not initialised: mixer file has no capture gain, recordings about 18 dB low");
+    /*
+     * OpenUI: the ACDB file is for boots with the calibration: no capture
+     * gain of ours and the earpiece gain of stock (G_6_DB). Asked for and
+     * not initialised (cut refused, loader not opened or acdb_init failed),
+     * the usual file is loaded instead. No stream exists yet.
+     */
+    if (openui_mixer_acdb && !my_data->is_acdb_initialized) {
+        char openui_plain[MIXER_PATH_MAX_LENGTH];
+        struct audio_route *openui_ar = NULL;
+
+        snprintf(openui_plain, sizeof(openui_plain), "%s_%s_%s.xml",
+                 MIXER_XML_BASE_STRING, snd_split_handle->snd_card,
+                 snd_split_handle->form_factor);
+        if (audio_extn_utils_resolve_config_file(openui_plain))
+            openui_ar = audio_route_init(adev->snd_card, openui_plain);
+        if (openui_ar) {
+            audio_route_free(adev->audio_route);
+            adev->audio_route = openui_ar;
+            openui_mixer_acdb = false;
+            strlcpy(openui_mixer_file, openui_plain, sizeof(openui_mixer_file));
+            ALOGE("OpenUI: ACDB asked for but not initialised: mixer file %s instead", openui_plain);
+        } else {
+            ALOGE("OpenUI: ACDB asked for but not initialised and %s not loaded: ACDB mixer file kept, earpiece at the gain of stock without calibration, recordings about 18 dB low",
+                  openui_plain);
+        }
+    }
     /*
      * OpenUI: the loader is initialised (or was given up). The entry points
      * that take or return calibration from outside, or load the files
