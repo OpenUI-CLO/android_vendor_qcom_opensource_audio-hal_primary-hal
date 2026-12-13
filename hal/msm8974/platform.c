@@ -3185,6 +3185,14 @@ static void configure_flicker_sensor_input(struct mixer *mixer)
 }
 #endif
 
+/* OpenUI: the mixer paths file platform_init() loaded, for the dump. */
+static char openui_mixer_file[MIXER_PATH_MAX_LENGTH];
+
+const char *openui_mixer_file_name(void)
+{
+    return openui_mixer_file;
+}
+
 void *platform_init(struct audio_device *adev)
 {
     char platform[PROPERTY_VALUE_MAX];
@@ -3194,6 +3202,7 @@ void *platform_init(struct audio_device *adev)
     char *snd_card_name = NULL;
     char mixer_xml_file[MIXER_PATH_MAX_LENGTH]= {0};
     char platform_info_file[MIXER_PATH_MAX_LENGTH]= {0};
+    bool openui_mixer_acdb = false; /* the mixer file of the ACDB boots is in use */
     char ffspEnable[PROPERTY_VALUE_MAX];
     int idx;
     int wsaCount =0;
@@ -3515,10 +3524,30 @@ void *platform_init(struct audio_device *adev)
          * done to preserve backward compatibility but not mandatory as
          * long as the mixer files are named as per above assumption.
         */
-        snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s_%s.xml",
+        /*
+         * OpenUI: a boot that asks for the ACDB takes the file without the
+         * capture gain of ours, <base>_<card>_acdb.xml: the calibration
+         * brings its own. Chosen on what was asked for, before the loader
+         * is opened. Without that file, the usual one.
+         */
+        if (openui_acdb_requested()) {
+            char openui_name[MIXER_PATH_MAX_LENGTH];
+
+            snprintf(openui_name, sizeof(openui_name), "%s_%s_acdb.xml",
+                     MIXER_XML_BASE_STRING, snd_split_handle->snd_card);
+            strlcpy(mixer_xml_file, openui_name, sizeof(mixer_xml_file));
+            openui_mixer_acdb = audio_extn_utils_resolve_config_file(mixer_xml_file);
+            if (!openui_mixer_acdb) {
+                ALOGE("OpenUI: ACDB asked for, %s missing: plain mixer file, capture about 18 dB hot",
+                      openui_name);
+                memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
+            }
+        }
+        if (!openui_mixer_acdb)
+            snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s_%s.xml",
                          MIXER_XML_BASE_STRING, snd_split_handle->snd_card,
                          snd_split_handle->form_factor);
-        if (!audio_extn_utils_resolve_config_file(mixer_xml_file)) {
+        if (!openui_mixer_acdb && !audio_extn_utils_resolve_config_file(mixer_xml_file)) {
             memset(mixer_xml_file, 0, sizeof(mixer_xml_file));
             snprintf(mixer_xml_file, sizeof(mixer_xml_file), "%s_%s.xml",
                          MIXER_XML_BASE_STRING, snd_split_handle->variant);
@@ -3537,6 +3566,7 @@ void *platform_init(struct audio_device *adev)
         }
 
         ALOGD("%s: Loading mixer file: %s", __func__, mixer_xml_file);
+        strlcpy(openui_mixer_file, mixer_xml_file, sizeof(openui_mixer_file));
         if (audio_extn_read_xml(adev, adev->snd_card, mixer_xml_file,
             get_xml_file_path(MIXER_XML_PATH_AUXPCM_NAME)) == -ENOSYS) {
             adev->audio_route = audio_route_init(adev->snd_card, mixer_xml_file);
@@ -3743,6 +3773,8 @@ void *platform_init(struct audio_device *adev)
     log_utils_init();
 #endif
 acdb_init_fail:
+    if (openui_mixer_acdb && !my_data->is_acdb_initialized)
+        ALOGE("OpenUI: ACDB asked for but not initialised: mixer file has no capture gain, recordings about 18 dB low");
     /*
      * OpenUI: the loader is initialised (or was given up). The entry points
      * that take or return calibration from outside, or load the files

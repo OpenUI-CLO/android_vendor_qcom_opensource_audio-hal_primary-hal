@@ -812,6 +812,9 @@ void openui_acdb_cut_result(bool in_force);
  */
 int openui_cal_refused_count(void);
 
+/* OpenUI: the mixer paths file platform_init() loaded; "" before that. */
+const char *openui_mixer_file_name(void);
+
 bool audio_is_true_native_stream_active(struct audio_device *adev);
 
 bool audio_is_dsd_native_stream_active(struct audio_device *adev);
