@@ -1178,6 +1178,10 @@ int pcm_ioctl(struct pcm *pcm, int request, ...)
 static bool spk_guard_route_held(const struct audio_usecase *usecase);
 static void spk_guard_device_change(const struct audio_usecase *usecase,
                                     snd_device_t new_snd_device);
+/* OpenUI stereo, defined before out_write() */
+static snd_device_t openui_stereo_derive(struct audio_device *adev,
+                                         const struct audio_usecase *uc,
+                                         snd_device_t derived);
 
 int enable_audio_route(struct audio_device *adev,
                        struct audio_usecase *usecase)
@@ -1819,6 +1823,8 @@ static void check_usecases_codec_backend(struct audio_device *adev,
                 (usecase->type != PCM_PASSTHROUGH)) {
             uc_derive_snd_device = derive_playback_snd_device(adev->platform,
                                                usecase, uc_info, snd_device);
+            uc_derive_snd_device = openui_stereo_derive(adev, usecase,
+                                                        uc_derive_snd_device);
             if (((uc_derive_snd_device != usecase->out_snd_device) || force_routing) &&
                 (is_codec_backend_out_device_type(&usecase->device_list) ||
                 compare_device_type(&usecase->device_list, AUDIO_DEVICE_OUT_AUX_DIGITAL) ||
@@ -4744,6 +4750,7 @@ int out_standby_l(struct audio_stream *stream)
 /* OpenUI speaker guard, defined before out_write() */
 static void spk_guard_dump(int fd, const char *prefix, const struct stream_out *out);
 static void spk_mono_dump(int fd, const char *prefix, const struct stream_out *out);
+static void openui_stereo_dump(int fd, const char *prefix, const struct stream_out *out);
 
 static int out_dump(const struct audio_stream *stream, int fd)
 {
@@ -4755,6 +4762,7 @@ static int out_dump(const struct audio_stream *stream, int fd)
     const bool locked = (pthread_mutex_trylock(&out->lock) == 0);
     spk_guard_dump(fd, "      ", out);
     spk_mono_dump(fd, "      ", out);
+    openui_stereo_dump(fd, "      ", out);
     dprintf(fd, "      Standby: %s\n", out->standby ? "yes" : "no");
     dprintf(fd, "      Frames written: %lld\n", (long long)out->written);
 
@@ -7102,6 +7110,305 @@ void openui_stereo_call_ended(struct audio_device *adev)
     adev->openui_call_end_ns = openui_boottime_ns();
 }
 
+/*
+ * OpenUI stereo on the speaker and the call earpiece (optional, off by
+ * default).
+ *
+ * While it is allowed, a 16 bit stereo stream that Android sends to the
+ * speaker alone plays on speaker-and-handset-stereo: the speaker (PRI_MI2S_RX)
+ * and the earpiece (RX_CDC_DMA_RX_0) at once. Android still sees the speaker.
+ * In out_write() frame[0] carries the channel for the speaker and frame[1]
+ * the one for the earpiece, high-passed at 500 Hz and trimmed
+ * (openui_stereo_dsp.h).
+ *
+ *  - When: openui_stereo_check(), the only place that decides, for the
+ *    device choice and for the look before each buffer alike.
+ *  - Entering and leaving go through a restart of the stream (standby, then
+ *    the next write starts it on the new device), at most one per second
+ *    per stream. A running stream never enters the combination live.
+ *  - persist.vendor.openui.stereo_ear is read at every check;
+ *    stereo_ear_invert, stereo_ear_trim_db and stereo_ear_delay_ms at every
+ *    stream start.
+ *  - Said at every start ("OpenUI stereo: stream start: ..."), at every
+ *    restart, and in the dumps.
+ */
+#define OPENUI_STEREO_PROP "persist.vendor.openui.stereo_ear"
+#define OPENUI_STEREO_INVERT_PROP "persist.vendor.openui.stereo_ear_invert"
+#define OPENUI_STEREO_TRIM_PROP "persist.vendor.openui.stereo_ear_trim_db"
+#define OPENUI_STEREO_DELAY_PROP "persist.vendor.openui.stereo_ear_delay_ms"
+#define OPENUI_STEREO_RESTART_GAP_NS 1000000000LL
+
+static bool openui_speaker_alone(struct listnode *devices)
+{
+    return is_single_device_type_equal(devices, AUDIO_DEVICE_OUT_SPEAKER);
+}
+
+static bool openui_stereo_usecase_ok(const struct stream_out *out)
+{
+    const audio_output_flags_t bad = AUDIO_OUTPUT_FLAG_DIRECT |
+            AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_MMAP_NOIRQ |
+            AUDIO_OUTPUT_FLAG_VOIP_RX | AUDIO_OUTPUT_FLAG_RAW;
+
+    return (out->usecase == USECASE_AUDIO_PLAYBACK_DEEP_BUFFER ||
+            out->usecase == USECASE_AUDIO_PLAYBACK_LOW_LATENCY) &&
+           (out->flags & bad) == 0 && !out->realtime;
+}
+
+/*
+ * adev->lock held. OPENUI_STEREO_OK, or the first reason stereo is not
+ * allowed for out. A future ultrasound usecase must make this false: it
+ * would use RX INT0_2 of the earpiece too.
+ */
+static int openui_stereo_check(struct audio_device *adev, struct stream_out *out)
+{
+    struct openui_stereo_in in;
+    struct listnode *node;
+
+    memset(&in, 0, sizeof(in));
+    in.prop = property_get_bool(OPENUI_STEREO_PROP, false);
+    in.acdb = openui_acdb_requested();
+    in.mode_normal = adev->mode == AUDIO_MODE_NORMAL;
+    in.call = voice_is_in_call_or_call_screen(adev);
+    in.voip = voice_extn_compress_voip_is_active(adev);
+    in.capture = adev_get_active_input(adev) != NULL;
+    in.rotation = adev->openui_rotation;
+    in.screen_off = adev->screen_off;
+    in.now_ns = openui_boottime_ns();
+    in.call_end_ns = adev->openui_call_end_ns;
+    if (out != NULL) {
+        in.usecase_ok = openui_stereo_usecase_ok(out);
+        in.pcm16_stereo = spk_mono_format(out);
+        in.sample_rate = out->sample_rate;
+        in.device_ok = openui_speaker_alone(&out->device_list);
+    }
+    list_for_each(node, &adev->usecase_list) {
+        struct audio_usecase *uc = node_to_item(node, struct audio_usecase, list);
+
+        if (uc->id == USECASE_AUDIO_PLAYBACK_VOIP ||
+            uc->id == USECASE_AUDIO_RECORD_VOIP ||
+            uc->id == USECASE_COMPRESS_VOIP_CALL || uc->type == VOIP_CALL)
+            in.voip = true;
+        else if (uc->type == VOICE_CALL)
+            in.call = true;
+        else if (uc->type == PCM_CAPTURE)
+            in.capture = true;
+        else if (out != NULL && uc->id == out->usecase && uc->stream.out == out)
+            continue;
+        else if (uc->type == PCM_PLAYBACK) {
+            /* another stream on the earpiece or the headphones shares RX0 */
+            if (!openui_speaker_alone(&uc->device_list))
+                in.device_ok = false;
+        } else {
+            in.usecase_ok = false;
+        }
+    }
+    return openui_stereo_decide(&in);
+}
+
+/* adev->lock held. The usecase of out, or NULL. */
+static struct audio_usecase *openui_stereo_usecase(struct audio_device *adev,
+                                                   const struct stream_out *out)
+{
+    struct audio_usecase *uc = get_usecase_from_list(adev, out->usecase);
+
+    if (uc == NULL || uc->type != PCM_PLAYBACK || uc->stream.out != out)
+        return NULL;
+    return uc;
+}
+
+bool openui_stereo_wanted(struct audio_device *adev, struct stream_out *out)
+{
+    const struct audio_usecase *uc;
+
+    if (out == NULL)
+        return false;
+    uc = openui_stereo_usecase(adev, out);
+    if (uc == NULL ||
+        (uc->out_snd_device != SND_DEVICE_NONE &&
+         uc->out_snd_device != SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO))
+        return false;
+    return openui_stereo_check(adev, out) == OPENUI_STEREO_OK;
+}
+
+/*
+ * adev->lock held, from check_usecases_codec_backend(): another usecase
+ * moves the streams that share its back end. The combination matches the
+ * speaker back end, so CLO would carry a speaker stream onto it, or carry a
+ * stream on it to the earpiece or headphones. Here a speaker stream keeps
+ * the combination only while it is allowed, else gets the speaker; and
+ * none is carried onto it.
+ */
+static snd_device_t openui_stereo_derive(struct audio_device *adev,
+                                         const struct audio_usecase *uc,
+                                         snd_device_t derived)
+{
+    const snd_device_t combo = SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO;
+
+    if (uc->out_snd_device != combo && derived != combo)
+        return derived;
+    if (uc->out_snd_device != combo)
+        return uc->out_snd_device;
+    if (uc->type == PCM_PLAYBACK && uc->stream.out != NULL &&
+        openui_stereo_check(adev, uc->stream.out) == OPENUI_STEREO_OK)
+        return combo;
+    return SND_DEVICE_OUT_SPEAKER;
+}
+
+/* A new output stream: nothing decided yet. */
+static void openui_stereo_stream_init(struct stream_out *out)
+{
+    out->openui_st_on = false;
+    out->openui_st_pending = false;
+    out->openui_st_unsure = false;
+    out->openui_st_invert = false;
+    out->openui_st_reason = OPENUI_STEREO_STANDBY;
+    out->openui_st_rotation = -1;
+    out->openui_st_trim_db = OPENUI_STEREO_TRIM_DEFAULT_DB;
+    out->openui_st_delay_ms = 0;
+    out->openui_st_last_want = -1;
+    out->openui_st_restarts = 0;
+    out->openui_st_restart_ns = 0;
+    openui_stereo_dsp_init(&out->openui_st_dsp, false, OPENUI_STEREO_TRIM_DEFAULT_DB, 0);
+}
+
+/* "on", or "off (<reason>)"; "pending" when allowed but not moved yet. */
+static void openui_stereo_state(const struct stream_out *out, char *buf, size_t len)
+{
+    int reason = out->openui_st_reason;
+
+    if (out->standby)
+        reason = OPENUI_STEREO_STANDBY;
+    else if (out->openui_st_on) {
+        snprintf(buf, len, "on");
+        return;
+    } else if (reason == OPENUI_STEREO_OK)
+        reason = OPENUI_STEREO_PENDING;
+    snprintf(buf, len, "off (%s)", openui_stereo_reason_str(reason));
+}
+
+/*
+ * out->lock and adev->lock held, the stream has just left standby: the
+ * device select_devices() gave it, and the settings for this run.
+ */
+static void openui_stereo_start(struct audio_device *adev, struct stream_out *out)
+{
+    const struct audio_usecase *uc = openui_stereo_usecase(adev, out);
+    char value[PROPERTY_VALUE_MAX];
+    char state[32];
+
+    out->openui_st_on = uc != NULL &&
+            uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO;
+    out->openui_st_reason = openui_stereo_check(adev, out);
+    out->openui_st_pending = out->openui_st_on != (out->openui_st_reason == OPENUI_STEREO_OK);
+    out->openui_st_unsure = false;
+    out->openui_st_rotation = adev->openui_rotation;
+    out->openui_st_invert = property_get_bool(OPENUI_STEREO_INVERT_PROP, false);
+    property_get(OPENUI_STEREO_TRIM_PROP, value, "");
+    out->openui_st_trim_db = openui_stereo_parse_trim(value);
+    property_get(OPENUI_STEREO_DELAY_PROP, value, "");
+    out->openui_st_delay_ms = openui_stereo_parse_delay(value);
+    openui_stereo_dsp_init(&out->openui_st_dsp,
+                           openui_stereo_swap_for(out->openui_st_rotation, out->openui_st_invert),
+                           out->openui_st_trim_db, out->openui_st_delay_ms);
+    openui_stereo_state(out, state, sizeof(state));
+    ALOGI("OpenUI stereo: stream start: %s rotation(%d) swap(%d) trim(%d) delay(%d): usecase(%d: %s)",
+          state, out->openui_st_rotation, out->openui_st_dsp.swap ? 1 : 0,
+          out->openui_st_trim_db, out->openui_st_delay_ms,
+          out->usecase, use_case_table[out->usecase]);
+}
+
+/*
+ * out->lock held, first thing in out_write() of a running stream. Never
+ * waits for adev->lock: when it is busy, the last answer stands for this
+ * buffer, and if that answer was about to change, channel 1 is high-passed
+ * anyway (openui_st_unsure). A stream on the wrong device, or with the swap
+ * of another rotation, goes through standby; the write that follows starts
+ * it again on the device of openui_stereo_check(). At most one restart per
+ * second, and not twice in a row for the same answer (a start that cannot
+ * give it would otherwise restart forever).
+ */
+static void openui_stereo_follow(struct audio_device *adev, struct stream_out *out)
+{
+    const struct audio_usecase *uc;
+    const bool was_unsure = out->openui_st_unsure;
+    bool want, swap;
+    int64_t now;
+
+    out->openui_st_unsure = false;
+    if (out->standby)
+        return;
+    if (pthread_mutex_trylock(&adev->lock) != 0) {
+        if (out->openui_st_pending && !out->openui_st_on) {
+            if (!was_unsure)
+                openui_stereo_dsp_reset(&out->openui_st_dsp);
+            out->openui_st_unsure = true;
+        }
+        return;
+    }
+    uc = openui_stereo_usecase(adev, out);
+    out->openui_st_on = uc != NULL &&
+            uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO;
+    out->openui_st_reason = openui_stereo_check(adev, out);
+    want = out->openui_st_reason == OPENUI_STEREO_OK;
+    swap = openui_stereo_swap_for(adev->openui_rotation, out->openui_st_invert);
+    out->openui_st_pending = want != out->openui_st_on ||
+            (want && swap != out->openui_st_dsp.swap);
+    if (!out->openui_st_pending) {
+        out->openui_st_last_want = -1;
+        pthread_mutex_unlock(&adev->lock);
+        return;
+    }
+    now = openui_boottime_ns();
+    if (out->openui_st_last_want == (want ? 1 : 0) ||
+        (out->openui_st_restart_ns != 0 &&
+         now - out->openui_st_restart_ns < OPENUI_STEREO_RESTART_GAP_NS)) {
+        pthread_mutex_unlock(&adev->lock);
+        return;
+    }
+    out->openui_st_restart_ns = now;
+    out->openui_st_last_want = want ? 1 : 0;
+    out->openui_st_restarts++;
+    ALOGI("OpenUI stereo: restart: %s -> %s (%s) rotation(%d): usecase(%d: %s)",
+          out->openui_st_on ? "on" : "off", want ? "on" : "off",
+          openui_stereo_reason_str(out->openui_st_reason), adev->openui_rotation,
+          out->usecase, use_case_table[out->usecase]);
+    out_standby_l(&out->stream.common);
+    pthread_mutex_unlock(&adev->lock);
+}
+
+/* out->lock held, after the guard and the mono downmix. */
+static void openui_stereo_apply(struct stream_out *out, void *buffer, size_t bytes)
+{
+    const size_t frames = bytes / (2 * sizeof(int16_t));
+
+    if (!spk_mono_format(out))
+        return;
+    if (out->openui_st_on)
+        openui_stereo_process(&out->openui_st_dsp, (int16_t *)buffer, frames);
+    else if (out->openui_st_unsure)
+        openui_stereo_filter_only(&out->openui_st_dsp, (int16_t *)buffer, frames);
+}
+
+static void openui_stereo_dump(int fd, const char *prefix, const struct stream_out *out)
+{
+    char state[32];
+
+    openui_stereo_state(out, state, sizeof(state));
+    dprintf(fd, "%sOpenUI stereo: %s rotation(%d) swap(%d) trim(%d) delay(%d) restarts(%d)\n",
+            prefix, state,
+            out->openui_st_rotation, out->openui_st_dsp.swap ? 1 : 0,
+            out->openui_st_trim_db, out->openui_st_delay_ms, out->openui_st_restarts);
+}
+
+static void openui_stereo_dump_device(int fd, const struct audio_device *adev)
+{
+    dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld)\n",
+            property_get_bool(OPENUI_STEREO_PROP, false) ? 1 : 0, adev->openui_rotation,
+            adev->screen_off ? 1 : 0, (int)adev->mode,
+            (long long)openui_stereo_wait_left_ms(openui_boottime_ns(),
+                                                  adev->openui_call_end_ns));
+}
+
 
 #ifdef NO_AUDIO_OUT
 static ssize_t out_write_for_no_output(struct audio_stream_out *stream,
@@ -7147,6 +7454,8 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
      */
     if (openui_acdb_requested())
         spk_guard_restart(adev, out);
+    /* OpenUI stereo: a stream on the wrong device restarts here too. */
+    openui_stereo_follow(adev, out);
     if (out->standby)
         spk_guard_refresh(out);
     spk_guard_apply(out->openui_guard_q15, out->format, (void *)buffer, bytes);
@@ -7269,6 +7578,7 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         out->last_fifo_valid = false; // we're coming out of standby, last_fifo isn't valid.
         spk_guard_confirm(adev, out, (void *)buffer, bytes);
         spk_mono_start(adev, out);
+        openui_stereo_start(adev, out);
 
         if ((last_known_cal_step != -1) && (adev->platform != NULL) &&
             !openui_acdb_requested()) {
@@ -7300,6 +7610,8 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         spk_guard_silence(out->format, (void *)buffer, bytes);
     if (spk_mono_active(out))
         spk_mono_apply((void *)buffer, bytes);
+    /* OpenUI stereo: speaker channel to frame[0], filtered earpiece to frame[1] */
+    openui_stereo_apply(out, (void *)buffer, bytes);
 
     if (adev->is_channel_status_set == false &&
             compare_device_type(&out->device_list,
@@ -9167,6 +9479,7 @@ int adev_open_output_stream(struct audio_hw_device *dev,
     }
     spk_guard_stream_init(out);
     spk_mono_stream_init(out);
+    openui_stereo_stream_init(out);
 
     pthread_mutex_init(&out->lock, (const pthread_mutexattr_t *) NULL);
     pthread_mutex_init(&out->pre_lock, (const pthread_mutexattr_t *) NULL);
@@ -11677,11 +11990,12 @@ int adev_set_audio_port_config(struct audio_hw_device *dev,
     return ret;
 }
 
-static int adev_dump(const audio_hw_device_t *device __unused,
+static int adev_dump(const audio_hw_device_t *device,
                      int fd)
 {
     spk_guard_dump(fd, "", NULL);
     spk_guard_dump_devices(fd);
+    openui_stereo_dump_device(fd, (const struct audio_device *)device);
     return 0;
 }
 

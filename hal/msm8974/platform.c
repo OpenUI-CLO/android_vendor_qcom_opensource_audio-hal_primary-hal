@@ -6902,6 +6902,9 @@ snd_device_t platform_get_output_snd_device(void *platform, struct stream_out *o
           else {
             if (out->usecase == USECASE_AUDIO_PLAYBACK_WITH_HAPTICS)
                     snd_device = SND_DEVICE_OUT_SPEAKER_AND_HAPTICS;
+            /* OpenUI: optional stereo, speaker + earpiece (audio_hw.c) */
+            else if (uc_type == PCM_PLAYBACK && openui_stereo_wanted(adev, out))
+                    snd_device = SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO;
             else
                     snd_device = SND_DEVICE_OUT_SPEAKER;
           }
