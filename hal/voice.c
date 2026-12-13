@@ -713,6 +713,13 @@ int voice_start_call(struct audio_device *adev)
 {
     int ret = 0;
 
+    /* OpenUI: refused before the call state changes, see voice_start_usecase(). */
+    if (openui_acdb_requested()) {
+        ALOGE("OpenUI: voice call refused with ACDB: usecase(%s)",
+              use_case_table[USECASE_VOICE_CALL]);
+        return -ENOSYS;
+    }
+
     adev->voice.in_call = true;
 
     voice_set_mic_mute(adev, adev->voice.mic_mute);
