@@ -793,6 +793,9 @@ struct audio_device {
     int openui_rotation;          /* -1 unknown, else the last "rotation=" value */
     int64_t openui_call_end_ns;   /* CLOCK_BOOTTIME of the last call/VoIP/mode end */
     bool openui_st_failed;        /* a start or write on the combination failed */
+    /* OpenUI: hostless PRI_MI2S_TX VI feedback for TFA9874 TFADSP protection. */
+    struct pcm *openui_vi_pcm;
+    int openui_vi_refcnt;
 };
 
 struct audio_patch_record {

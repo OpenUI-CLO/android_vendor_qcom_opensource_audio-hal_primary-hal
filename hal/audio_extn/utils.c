@@ -1216,6 +1216,8 @@ int audio_extn_utils_get_app_sample_rate_for_device(
         } else if (usecase->id == USECASE_AUDIO_SPKR_CALIB_TX) {
             if ((property_get("vendor.audio.spkr_prot.tx.sampling_rate", value, NULL) > 0))
                 sample_rate = atoi(value);
+            else if (usecase->in_app_type_cfg.sample_rate > 0)
+                sample_rate = usecase->in_app_type_cfg.sample_rate;
             else
                 sample_rate = SAMPLE_RATE_8000;
         }

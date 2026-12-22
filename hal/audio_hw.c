@@ -1182,6 +1182,9 @@ static void spk_guard_device_change(const struct audio_usecase *usecase,
 static snd_device_t openui_stereo_derive(struct audio_device *adev,
                                          const struct audio_usecase *uc,
                                          snd_device_t derived);
+static bool openui_tfa_vi_is_speaker(snd_device_t snd_device);
+static void openui_tfa_vi_start(struct audio_device *adev);
+static void openui_tfa_vi_stop(struct audio_device *adev);
 
 int enable_audio_route(struct audio_device *adev,
                        struct audio_usecase *usecase)
@@ -1507,6 +1510,8 @@ int enable_snd_device(struct audio_device *adev,
             ALOGD("%s: init ec ref loopback", __func__);
             audio_extn_ffv_init_ec_ref_loopback(adev, snd_device);
         }
+        if (openui_tfa_vi_is_speaker(snd_device))
+            openui_tfa_vi_start(adev);
     }
     return 0;
 err:
@@ -1561,6 +1566,8 @@ int disable_snd_device(struct audio_device *adev,
             }
             platform_set_speaker_gain_in_combo(adev, snd_device, false);
         } else {
+            if (openui_tfa_vi_is_speaker(snd_device))
+                openui_tfa_vi_stop(adev);
             audio_route_reset_and_update_path(adev->audio_route, device_name);
         }
 
@@ -7224,6 +7231,8 @@ static int openui_stereo_check(struct audio_device *adev, struct stream_out *out
             in.voip = true;
         else if (uc->type == VOICE_CALL)
             in.call = true;
+        else if (uc->id == USECASE_AUDIO_SPKR_CALIB_TX)
+            continue;
         else if (uc->type == PCM_CAPTURE)
             in.capture = true;
         else if (out != NULL && uc->id == out->usecase && uc->stream.out == out)
@@ -7475,14 +7484,141 @@ static void openui_stereo_dump(int fd, const char *prefix, const struct stream_o
             out->openui_st_dsp.mono ? 1 : 0);
 }
 
+/*
+ * OpenUI: hostless VI feedback capture on PRI_MI2S_TX for TFA9874 TFADSP
+ * speaker protection. Active under adev->lock while any speaker device is on
+ * and ACDB calibration is enabled (unless persist.vendor.openui.tfa_vi=0).
+ */
+#define OPENUI_TFA_VI_PROP "persist.vendor.openui.tfa_vi"
+
+static bool openui_tfa_vi_is_speaker(snd_device_t snd_device)
+{
+    switch (snd_device) {
+    case SND_DEVICE_OUT_SPEAKER:
+    case SND_DEVICE_OUT_SPEAKER_REVERSE:
+    case SND_DEVICE_OUT_SPEAKER_SAFE:
+    case SND_DEVICE_OUT_VOICE_SPEAKER:
+    case SND_DEVICE_OUT_VOICE_SPEAKER_2:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool openui_tfa_vi_enabled(void)
+{
+    return openui_acdb_requested() && property_get_bool(OPENUI_TFA_VI_PROP, true);
+}
+
+static void openui_tfa_vi_start(struct audio_device *adev)
+{
+    static struct pcm_config pcm_cfg_vi = {
+        .channels = 2,
+        .rate = 48000,
+        .period_size = 256,
+        .period_count = 4,
+        .format = PCM_FORMAT_S16_LE,
+        .start_threshold = 0,
+        .stop_threshold = INT_MAX,
+        .avail_min = 0,
+    };
+    struct audio_usecase *uc_info_tx;
+    int pcm_dev_tx_id;
+
+    if (!openui_tfa_vi_enabled())
+        return;
+
+    if (adev->openui_vi_refcnt > 0) {
+        adev->openui_vi_refcnt++;
+        return;
+    }
+
+    pcm_dev_tx_id = platform_get_pcm_device_id(USECASE_AUDIO_SPKR_CALIB_TX,
+                                               PCM_CAPTURE);
+    if (pcm_dev_tx_id < 0) {
+        ALOGE("%s: OpenUI: invalid VI TX pcm device (%d)", __func__, pcm_dev_tx_id);
+        return;
+    }
+
+    uc_info_tx = calloc(1, sizeof(*uc_info_tx));
+    if (!uc_info_tx)
+        return;
+
+    uc_info_tx->id = USECASE_AUDIO_SPKR_CALIB_TX;
+    uc_info_tx->type = PCM_CAPTURE;
+    uc_info_tx->in_snd_device = SND_DEVICE_IN_CAPTURE_VI_FEEDBACK;
+    uc_info_tx->out_snd_device = SND_DEVICE_NONE;
+    uc_info_tx->in_app_type_cfg.sample_rate = 48000;
+    list_init(&uc_info_tx->device_list);
+
+    list_add_tail(&adev->usecase_list, &uc_info_tx->list);
+    enable_snd_device(adev, SND_DEVICE_IN_CAPTURE_VI_FEEDBACK);
+    enable_audio_route(adev, uc_info_tx);
+
+    adev->openui_vi_pcm = pcm_open(adev->snd_card, pcm_dev_tx_id,
+                                   PCM_IN, &pcm_cfg_vi);
+    if (!adev->openui_vi_pcm || !pcm_is_ready(adev->openui_vi_pcm)) {
+        ALOGE("%s: OpenUI: VI pcm_open(%d) failed: %s", __func__, pcm_dev_tx_id,
+              adev->openui_vi_pcm ? pcm_get_error(adev->openui_vi_pcm) : "oom");
+        goto err;
+    }
+    if (pcm_start(adev->openui_vi_pcm) < 0) {
+        ALOGE("%s: OpenUI: VI pcm_start(%d) failed: %s", __func__, pcm_dev_tx_id,
+              pcm_get_error(adev->openui_vi_pcm));
+        goto err;
+    }
+
+    adev->openui_vi_refcnt = 1;
+    ALOGI("%s: OpenUI: TFA VI feedback started: pcm(%d) rate(48000) ch(2) fmt(S16_LE)",
+          __func__, pcm_dev_tx_id);
+    return;
+
+err:
+    if (adev->openui_vi_pcm) {
+        pcm_close(adev->openui_vi_pcm);
+        adev->openui_vi_pcm = NULL;
+    }
+    disable_audio_route(adev, uc_info_tx);
+    disable_snd_device(adev, SND_DEVICE_IN_CAPTURE_VI_FEEDBACK);
+    list_remove(&uc_info_tx->list);
+    free(uc_info_tx);
+}
+
+static void openui_tfa_vi_stop(struct audio_device *adev)
+{
+    struct audio_usecase *uc_info_tx;
+
+    if (adev->openui_vi_refcnt <= 0)
+        return;
+
+    adev->openui_vi_refcnt--;
+    if (adev->openui_vi_refcnt > 0)
+        return;
+
+    if (adev->openui_vi_pcm) {
+        pcm_close(adev->openui_vi_pcm);
+        adev->openui_vi_pcm = NULL;
+    }
+
+    uc_info_tx = get_usecase_from_list(adev, USECASE_AUDIO_SPKR_CALIB_TX);
+    disable_snd_device(adev, SND_DEVICE_IN_CAPTURE_VI_FEEDBACK);
+    if (uc_info_tx) {
+        disable_audio_route(adev, uc_info_tx);
+        list_remove(&uc_info_tx->list);
+        free(uc_info_tx);
+    }
+    ALOGI("%s: OpenUI: TFA VI feedback stopped", __func__);
+}
+
 static void openui_stereo_dump_device(int fd, const struct audio_device *adev)
 {
-    dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld) failed(%d) config(%d)\n",
+    dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld) failed(%d) config(%d) vi_refcnt(%d)\n",
             property_get_bool(OPENUI_STEREO_PROP, true) ? 1 : 0, adev->openui_rotation,
             adev->screen_off ? 1 : 0, (int)adev->mode,
             (long long)openui_stereo_wait_left_ms(openui_boottime_ns(),
                                                   adev->openui_call_end_ns),
-            adev->openui_st_failed ? 1 : 0, openui_stereo_config_loaded() ? 1 : 0);
+            adev->openui_st_failed ? 1 : 0, openui_stereo_config_loaded() ? 1 : 0,
+            adev->openui_vi_refcnt);
 }
 
 
