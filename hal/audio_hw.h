@@ -54,6 +54,7 @@
 #include "voice.h"
 #include "audio_hw_extn_api.h"
 #include "device_utils.h"
+#include "openui_stereo_dsp.h"
 
 #if LINUX_ENABLED
 #if defined(__LP64__)
@@ -415,6 +416,20 @@ struct stream_out {
     bool openui_mono_on;            /* the property, read at every start */
     bool openui_mono_dev;           /* the speaker alone is the device in use */
     snd_device_t openui_mono_snd;   /* the snd device that answer came from */
+    /* OpenUI: stereo on the speaker and the earpiece (openui_stereo_*() in
+     * out_write()). Under out->lock. */
+    bool openui_st_on;              /* the usecase is on speaker-and-handset-stereo */
+    bool openui_st_pending;         /* the last look wanted the other answer */
+    bool openui_st_unsure;          /* this buffer could not look: filter channel 1 */
+    bool openui_st_invert;          /* stereo_ear_invert, read at start */
+    int openui_st_reason;           /* OPENUI_STEREO_* of the last look */
+    int openui_st_rotation;
+    int openui_st_trim_db;
+    int openui_st_delay_ms;
+    int openui_st_last_want;        /* -1, or what the last restart was for */
+    int openui_st_restarts;
+    int64_t openui_st_restart_ns;   /* CLOCK_BOOTTIME of the last restart */
+    struct openui_stereo_dsp openui_st_dsp;
     /* Array of supported channel mask configurations. +1 so that the last entry is always 0 */
     audio_channel_mask_t supported_channel_masks[MAX_SUPPORTED_CHANNEL_MASKS + 1];
     audio_format_t supported_formats[MAX_SUPPORTED_FORMATS+1];
@@ -774,6 +789,10 @@ struct audio_device {
     Hashmap *io_streams_map;
     bool a2dp_started;
     bool ha_proxy_enable;
+    /* OpenUI: stereo on the speaker and the earpiece. Under adev->lock. */
+    int openui_rotation;          /* -1 unknown, else the last "rotation=" value */
+    int64_t openui_call_end_ns;   /* CLOCK_BOOTTIME of the last call/VoIP/mode end */
+    bool openui_st_failed;        /* a start or write on the combination failed */
 };
 
 struct audio_patch_record {
@@ -824,6 +843,27 @@ int openui_cal_refused_count(void);
 
 /* OpenUI: the mixer paths file platform_init() loaded; "" before that. */
 const char *openui_mixer_file_name(void);
+
+/*
+ * OpenUI: stereo on the speaker and the earpiece stays off for
+ * OPENUI_STEREO_WAIT_MS after a voice call, a VoIP usecase or a mode other
+ * than NORMAL ends; this stamps that moment. adev->lock held.
+ */
+void openui_stereo_call_ended(struct audio_device *adev);
+
+/*
+ * OpenUI: adev->lock held, from platform_get_output_snd_device(). True when
+ * this playback stream goes to speaker-and-handset-stereo instead of the
+ * speaker: openui_stereo_decide() allows it and the stream is starting or
+ * already there (a running stream enters only through a restart).
+ */
+bool openui_stereo_wanted(struct audio_device *adev, struct stream_out *out);
+
+/*
+ * OpenUI: true when the platform info XML gave a back end interface to both
+ * stereo devices, so that their paths and routes were installed with it.
+ */
+bool openui_stereo_config_loaded(void);
 
 bool audio_is_true_native_stream_active(struct audio_device *adev);
 

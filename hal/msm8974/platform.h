@@ -183,6 +183,9 @@ enum {
     SND_DEVICE_OUT_BUS_PAX,
     SND_DEVICE_OUT_BUS_RSE,
     SND_DEVICE_OUT_CALL_PROXY,
+    /* OpenUI: optional stereo, speaker + call earpiece, and its earpiece leg */
+    SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO,
+    SND_DEVICE_OUT_HANDSET_STEREO,
     SND_DEVICE_OUT_END,
 
     /*
