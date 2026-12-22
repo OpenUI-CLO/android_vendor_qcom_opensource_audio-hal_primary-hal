@@ -7111,15 +7111,16 @@ void openui_stereo_call_ended(struct audio_device *adev)
 }
 
 /*
- * OpenUI stereo on the speaker and the call earpiece (optional, off by
- * default).
+ * OpenUI stereo/reinforcement on the speaker and the call earpiece (enabled
+ * by default; set persist.vendor.openui.stereo_ear=0 to disable).
  *
  * While it is allowed, a 16 bit stereo stream that Android sends to the
  * speaker alone plays on speaker-and-handset-stereo: the speaker (PRI_MI2S_RX)
  * and the earpiece (RX_CDC_DMA_RX_0) at once. Android still sees the speaker.
- * In out_write() frame[0] carries the channel for the speaker and frame[1]
- * the one for the earpiece, high-passed at 500 Hz and trimmed
- * (openui_stereo_dsp.h).
+ * In landscape (90/270) frame[0] and frame[1] carry L/R according to rotation;
+ * in portrait (0/180/unknown) both carry the mono mix. With the screen off,
+ * the last known orientation is kept. The earpiece channel is always
+ * high-passed at 500 Hz and trimmed (openui_stereo_dsp.h).
  *
  *  - When: openui_stereo_check(), the only place that decides, for the
  *    device choice and for the look before each buffer alike.
@@ -7165,7 +7166,7 @@ static int openui_stereo_check(struct audio_device *adev, struct stream_out *out
     struct listnode *node;
 
     memset(&in, 0, sizeof(in));
-    in.prop = property_get_bool(OPENUI_STEREO_PROP, false);
+    in.prop = property_get_bool(OPENUI_STEREO_PROP, true);
     if (!in.prop) {
         /* turning the property off clears a failure; nothing else to look at */
         adev->openui_st_failed = false;
@@ -7278,7 +7279,8 @@ static void openui_stereo_stream_init(struct stream_out *out)
     out->openui_st_last_want = -1;
     out->openui_st_restarts = 0;
     out->openui_st_restart_ns = 0;
-    openui_stereo_dsp_init(&out->openui_st_dsp, false, OPENUI_STEREO_TRIM_DEFAULT_DB, 0);
+    openui_stereo_dsp_init(&out->openui_st_dsp, true, false,
+                           OPENUI_STEREO_TRIM_DEFAULT_DB, 0);
 }
 
 /* "on", or "off (<reason>)"; "pending" when allowed but not moved yet. */
@@ -7318,12 +7320,14 @@ static void openui_stereo_start(struct audio_device *adev, struct stream_out *ou
     property_get(OPENUI_STEREO_DELAY_PROP, value, "");
     out->openui_st_delay_ms = openui_stereo_parse_delay(value);
     openui_stereo_dsp_init(&out->openui_st_dsp,
+                           openui_stereo_mono_for(out->openui_st_rotation),
                            openui_stereo_swap_for(out->openui_st_rotation, out->openui_st_invert),
                            out->openui_st_trim_db, out->openui_st_delay_ms);
     openui_stereo_state(out, state, sizeof(state));
-    ALOGI("OpenUI stereo: stream start: %s rotation(%d) swap(%d) trim(%d) delay(%d): usecase(%d: %s)",
+    ALOGI("OpenUI stereo: stream start: %s rotation(%d) swap(%d) trim(%d) delay(%d) mono(%d): usecase(%d: %s)",
           state, out->openui_st_rotation, out->openui_st_dsp.swap ? 1 : 0,
           out->openui_st_trim_db, out->openui_st_delay_ms,
+          out->openui_st_dsp.mono ? 1 : 0,
           out->usecase, use_case_table[out->usecase]);
 }
 
@@ -7342,7 +7346,7 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
 {
     const struct audio_usecase *uc;
     const bool was_unsure = out->openui_st_unsure;
-    bool want, swap;
+    bool want, mono, swap;
     int64_t now;
 
     out->openui_st_unsure = false;
@@ -7361,15 +7365,20 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
             uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO;
     out->openui_st_reason = openui_stereo_check(adev, out);
     want = out->openui_st_reason == OPENUI_STEREO_OK;
-    swap = openui_stereo_swap_for(adev->openui_rotation, out->openui_st_invert);
-    if (want && out->openui_st_on && swap != out->openui_st_dsp.swap) {
-        /* 90 <-> 270: the devices stay, only the channels change sides */
+    mono = openui_stereo_mono_for(adev->openui_rotation);
+    swap = mono ? false : openui_stereo_swap_for(adev->openui_rotation, out->openui_st_invert);
+    if (want && out->openui_st_on &&
+        (mono != out->openui_st_dsp.mono || swap != out->openui_st_dsp.swap ||
+         out->openui_st_rotation != adev->openui_rotation)) {
+        /* orientation change: the devices stay, only mono/swap updates in place */
         out->openui_st_rotation = adev->openui_rotation;
-        openui_stereo_dsp_init(&out->openui_st_dsp, swap,
-                               out->openui_st_trim_db, out->openui_st_delay_ms);
-        ALOGI("OpenUI stereo: swap(%d) rotation(%d): usecase(%d: %s)",
-              swap ? 1 : 0, out->openui_st_rotation,
-              out->usecase, use_case_table[out->usecase]);
+        if (mono != out->openui_st_dsp.mono || swap != out->openui_st_dsp.swap) {
+            openui_stereo_dsp_init(&out->openui_st_dsp, mono, swap,
+                                   out->openui_st_trim_db, out->openui_st_delay_ms);
+            ALOGI("OpenUI stereo: mode(%s) swap(%d) rotation(%d): usecase(%d: %s)",
+                  mono ? "mono" : "stereo", swap ? 1 : 0, out->openui_st_rotation,
+                  out->usecase, use_case_table[out->usecase]);
+        }
     }
     out->openui_st_pending = want != out->openui_st_on;
     if (!out->openui_st_pending) {
@@ -7433,16 +7442,17 @@ static void openui_stereo_dump(int fd, const char *prefix, const struct stream_o
     char state[32];
 
     openui_stereo_state(out, state, sizeof(state));
-    dprintf(fd, "%sOpenUI stereo: %s rotation(%d) swap(%d) trim(%d) delay(%d) restarts(%d)\n",
+    dprintf(fd, "%sOpenUI stereo: %s rotation(%d) swap(%d) trim(%d) delay(%d) restarts(%d) mono(%d)\n",
             prefix, state,
             out->openui_st_rotation, out->openui_st_dsp.swap ? 1 : 0,
-            out->openui_st_trim_db, out->openui_st_delay_ms, out->openui_st_restarts);
+            out->openui_st_trim_db, out->openui_st_delay_ms, out->openui_st_restarts,
+            out->openui_st_dsp.mono ? 1 : 0);
 }
 
 static void openui_stereo_dump_device(int fd, const struct audio_device *adev)
 {
     dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld) failed(%d) config(%d)\n",
-            property_get_bool(OPENUI_STEREO_PROP, false) ? 1 : 0, adev->openui_rotation,
+            property_get_bool(OPENUI_STEREO_PROP, true) ? 1 : 0, adev->openui_rotation,
             adev->screen_off ? 1 : 0, (int)adev->mode,
             (long long)openui_stereo_wait_left_ms(openui_boottime_ns(),
                                                   adev->openui_call_end_ns),

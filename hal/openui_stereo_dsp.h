@@ -1,13 +1,14 @@
 /*
- * OpenUI: optional stereo on the speaker (bottom) and the call earpiece
- * (top). The pure parts, with no HAL state, so that they can also be built
- * and tested on a host:
- *  - when stereo is allowed (openui_stereo_decide()), from a plain set of
+ * OpenUI: speaker (bottom) + call earpiece (top) stereo/reinforcement mode.
+ * The pure parts, with no HAL state, so that they can also be built and
+ * tested on a host:
+ *  - when the mode is allowed (openui_stereo_decide()), from a plain set of
  *    inputs that audio_hw.c gathers under adev->lock;
  *  - the per-sample work on a 16 bit stereo buffer (openui_stereo_process()):
- *    L/R swap, a 4th order Butterworth high-pass at 500 Hz on the earpiece
- *    channel, the earpiece trim, an optional delay of either channel and
- *    saturation to 16 bits.
+ *    L/R stereo split in landscape (90/270) or mono reinforcement in portrait
+ *    (0/180/unknown), a 4th order Butterworth high-pass at 500 Hz on the
+ *    earpiece channel, the earpiece trim, an optional delay of either channel
+ *    and saturation to 16 bits.
  * Frame layout on the combined device: frame[0] goes to the speaker (slot 0,
  * the only one the amplifier plays), frame[1] to the earpiece (RX1).
  */
@@ -26,7 +27,7 @@
 #define OPENUI_STEREO_RATE 48000
 #define OPENUI_STEREO_WAIT_MS 5000
 #define OPENUI_STEREO_HPF_HZ 500.0
-#define OPENUI_STEREO_TRIM_DEFAULT_DB 12
+#define OPENUI_STEREO_TRIM_DEFAULT_DB 0
 #define OPENUI_STEREO_TRIM_MAX_DB 40
 #define OPENUI_STEREO_DELAY_MAX_MS 10
 #define OPENUI_STEREO_RING (OPENUI_STEREO_DELAY_MAX_MS * OPENUI_STEREO_RATE / 1000)
@@ -127,10 +128,6 @@ static inline int openui_stereo_decide(const struct openui_stereo_in *in)
         return OPENUI_STEREO_VOIP;
     if (in->capture)
         return OPENUI_STEREO_CAPTURE;
-    if (in->rotation != 90 && in->rotation != 270)
-        return OPENUI_STEREO_ROTATION;
-    if (in->screen_off)
-        return OPENUI_STEREO_SCREEN;
     if (openui_stereo_wait_left_ms(in->now_ns, in->call_end_ns) > 0)
         return OPENUI_STEREO_WAIT;
     if (!in->usecase_ok)
@@ -140,6 +137,15 @@ static inline int openui_stereo_decide(const struct openui_stereo_in *in)
     if (!in->device_ok)
         return OPENUI_STEREO_DEVICE;
     return OPENUI_STEREO_OK;
+}
+
+/*
+ * Portrait (0, 180) or unknown (-1): both speaker and earpiece get the mono
+ * mix (earpiece still high-passed). Landscape (90, 270): stereo split.
+ */
+static inline bool openui_stereo_mono_for(int rotation)
+{
+    return rotation != 90 && rotation != 270;
 }
 
 /*
@@ -200,6 +206,7 @@ struct openui_stereo_dsp {
     int delay;              /* frames: > 0 the earpiece later, < 0 the speaker later */
     int ring_len;
     int ring_pos;
+    bool mono;
     bool swap;
     int16_t ring[OPENUI_STEREO_RING];
 };
@@ -250,8 +257,8 @@ static inline void openui_stereo_dsp_reset(struct openui_stereo_dsp *d)
     memset(d->ring, 0, sizeof(d->ring));
 }
 
-static inline void openui_stereo_dsp_init(struct openui_stereo_dsp *d, bool swap,
-                                          int trim_db, int delay_ms)
+static inline void openui_stereo_dsp_init(struct openui_stereo_dsp *d, bool mono,
+                                          bool swap, int trim_db, int delay_ms)
 {
     if (trim_db < 0 || trim_db > OPENUI_STEREO_TRIM_MAX_DB)
         trim_db = OPENUI_STEREO_TRIM_MAX_DB;
@@ -264,7 +271,8 @@ static inline void openui_stereo_dsp_init(struct openui_stereo_dsp *d, bool swap
     d->trim_q15 = (int32_t)lround(32768.0 * pow(10.0, -(double)trim_db / 20.0));
     d->delay = delay_ms * (OPENUI_STEREO_RATE / 1000);
     d->ring_len = d->delay < 0 ? -d->delay : d->delay;
-    d->swap = swap;
+    d->mono = mono;
+    d->swap = mono ? false : swap;
     openui_stereo_dsp_reset(d);
 }
 
@@ -319,8 +327,18 @@ static inline void openui_stereo_process(struct openui_stereo_dsp *d, int16_t *p
     if (p == NULL)
         return;
     for (i = 0; i < frames; i++, p += 2) {
-        int16_t spk = d->swap ? p[1] : p[0];
-        int16_t ear = openui_stereo_ear(d, d->swap ? p[0] : p[1]);
+        int16_t spk, ear_in;
+
+        if (d->mono) {
+            /* -65536..65534 before the division, -32768..32767 after */
+            const int16_t m = (int16_t)(((int32_t)p[0] + (int32_t)p[1]) / 2);
+            spk = m;
+            ear_in = m;
+        } else {
+            spk = d->swap ? p[1] : p[0];
+            ear_in = d->swap ? p[0] : p[1];
+        }
+        int16_t ear = openui_stereo_ear(d, ear_in);
 
         if (d->delay > 0)
             ear = openui_stereo_delay_run(d, ear);
