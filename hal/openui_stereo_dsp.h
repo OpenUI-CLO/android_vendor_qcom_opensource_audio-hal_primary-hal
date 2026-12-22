@@ -114,8 +114,6 @@ static inline int openui_stereo_decide(const struct openui_stereo_in *in)
 {
     if (!in->prop)
         return OPENUI_STEREO_PROP;
-    if (in->acdb)
-        return OPENUI_STEREO_ACDB;
     if (!in->config_ok)
         return OPENUI_STEREO_CONFIG;
     if (in->failed)

@@ -5919,7 +5919,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * per boot (init.target.rc). Only the copies are read, once, when the
  * device is opened, so that a HAL that starts again keeps the level of
  * its boot:
- *   speaker   persist.vendor.openui.guard_acdb_spk_db   12..60
+ *   speaker   persist.vendor.openui.guard_acdb_spk_db    0..60
  *   earpiece  persist.vendor.openui.guard_acdb_ear_db    0..60
  *   wired     persist.vendor.openui.guard_acdb_hph_db    0..60
  * One or two decimal digits and nothing else. Missing, anything else or
@@ -5983,7 +5983,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 #define SPK_GUARD_ACDB_OLD_PROP "persist.vendor.openui.spk_guard_acdb_db"
 #define SPK_GUARD_ACDB_DEFAULT_DB 60
 /* The least the speaker can ask for with the ACDB. */
-#define SPK_GUARD_ACDB_SPK_MIN_DB 12
+#define SPK_GUARD_ACDB_SPK_MIN_DB 0
 /* The acdb id each kind of device was checked with (stock ids). */
 #define SPK_GUARD_ACDB_ID_SPK 10011
 #define SPK_GUARD_ACDB_ID_EAR 7
@@ -6029,6 +6029,7 @@ enum {
     SPK_GUARD_CLASS_EARPIECE,
     SPK_GUARD_CLASS_WIRED,
     SPK_GUARD_CLASS_COMBO,       /* speaker and headphones */
+    SPK_GUARD_CLASS_STEREO_EAR,  /* speaker and call earpiece stereo */
     SPK_GUARD_CLASS_OTHER,
 };
 
@@ -6240,6 +6241,8 @@ static int spk_guard_class_of(snd_device_t snd_device)
         return SPK_GUARD_CLASS_WIRED;
     case SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES:
         return SPK_GUARD_CLASS_COMBO;
+    case SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO:
+        return SPK_GUARD_CLASS_STEREO_EAR;
     default:
         return SPK_GUARD_CLASS_OTHER;
     }
@@ -6253,6 +6256,7 @@ static const char *spk_guard_class_str(int cls)
     case SPK_GUARD_CLASS_EARPIECE: return "earpiece";
     case SPK_GUARD_CLASS_WIRED: return "wired";
     case SPK_GUARD_CLASS_COMBO: return "combo";
+    case SPK_GUARD_CLASS_STEREO_EAR: return "stereo_ear";
     default: return "other";
     }
 }
@@ -6273,6 +6277,12 @@ static const char *spk_guard_reason_str(int reason)
 static int32_t spk_guard_combo_db(void)
 {
     return spk_guard_spk_db > spk_guard_hph_db ? spk_guard_spk_db : spk_guard_hph_db;
+}
+
+/* Speaker and earpiece stereo share one buffer: the larger attenuation. */
+static int32_t spk_guard_stereo_ear_db(void)
+{
+    return spk_guard_spk_db > spk_guard_ear_db ? spk_guard_spk_db : spk_guard_ear_db;
 }
 
 /*
@@ -6308,6 +6318,11 @@ static int32_t spk_guard_decide(int cap_state, int cls, bool id_ok, int *reason)
     case SPK_GUARD_CLASS_COMBO:
         db = spk_guard_combo_db();
         bad = spk_guard_spk_bad || spk_guard_hph_bad;
+        min = SPK_GUARD_ACDB_SPK_MIN_DB;
+        break;
+    case SPK_GUARD_CLASS_STEREO_EAR:
+        db = spk_guard_stereo_ear_db();
+        bad = spk_guard_spk_bad || spk_guard_ear_bad;
         min = SPK_GUARD_ACDB_SPK_MIN_DB;
         break;
     default:
@@ -6363,6 +6378,17 @@ static int32_t spk_guard_class_db(int cap_state, snd_device_t snd_device,
                 *acdb_id = hph;
         }
         break;
+    case SPK_GUARD_CLASS_STEREO_EAR:
+        *acdb_id = platform_get_snd_device_acdb_id(SND_DEVICE_OUT_SPEAKER);
+        if (*acdb_id == SPK_GUARD_ACDB_ID_SPK) {
+            const int ear = platform_get_snd_device_acdb_id(SND_DEVICE_OUT_HANDSET_STEREO);
+
+            if (ear == SPK_GUARD_ACDB_ID_EAR)
+                id_ok = true;
+            else
+                *acdb_id = ear;
+        }
+        break;
     default:
         break;
     }
@@ -6372,10 +6398,10 @@ static int32_t spk_guard_class_db(int cap_state, snd_device_t snd_device,
 /* "speaker(N) earpiece(N) ..." for the log and the dump of the device. */
 static const char *spk_guard_devices_str(char *buf, size_t len)
 {
-    snprintf(buf, len, "speaker(%d) earpiece(%d) wired(%d) combo(%d) other(%d) first(%d) speaker_min(%d) cap_limit(%d)",
+    snprintf(buf, len, "speaker(%d) earpiece(%d) wired(%d) combo(%d) stereo_ear(%d) other(%d) first(%d) speaker_min(%d) cap_limit(%d)",
              spk_guard_spk_db, spk_guard_ear_db, spk_guard_hph_db,
-             spk_guard_combo_db(), SPK_GUARD_ACDB_DEFAULT_DB, spk_guard_req_db,
-             SPK_GUARD_ACDB_SPK_MIN_DB, SPK_GUARD_CAP_MAX_ACDB);
+             spk_guard_combo_db(), spk_guard_stereo_ear_db(), SPK_GUARD_ACDB_DEFAULT_DB,
+             spk_guard_req_db, SPK_GUARD_ACDB_SPK_MIN_DB, SPK_GUARD_CAP_MAX_ACDB);
     return buf;
 }
 
