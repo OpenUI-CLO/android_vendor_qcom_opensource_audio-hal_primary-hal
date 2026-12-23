@@ -7752,13 +7752,16 @@ static void openui_us_apply_rx_mixer_locked(struct audio_device *adev)
     struct mixer *m = adev->mixer;
     openui_us_set_enum(m, "RX_CDC_DMA_RX_1 SampleRate", "KHZ_96");
     openui_us_set_enum(m, "RX_CDC_DMA_RX_1 Channels", "One");
+    openui_us_set_enum(m, "RX_EAR Mode", "ON");
+    openui_us_set_enum(m, "EAR PA GAIN", "G_6_DB");
+    openui_us_set_enum(m, "RDAC3_MUX", "RX1");
+    openui_us_set_int(m, "RX_COMP1 Switch", 0);
+    openui_us_set_int(m, "HPHL_COMP Switch", 0);
     openui_us_set_enum(m, "RX_MACRO RX2 MUX", "AIF2_PB");
     openui_us_set_enum(m, "RX INT0_2 MUX", "RX2");
     openui_us_set_int(m, "RX_RX0 Mix Digital Volume", 84);
     openui_us_set_enum(m, "RX INT0 DEM MUX", "CLSH_DSM_OUT");
     openui_us_set_int(m, "EAR_RDAC Switch", 1);
-    openui_us_set_enum(m, "EAR PA GAIN", "G_6_DB");
-    openui_us_set_enum(m, "RX_EAR Mode", "ON");
 }
 
 static void openui_us_apply_tx_mixer_locked(struct audio_device *adev)
@@ -7775,7 +7778,7 @@ static void openui_us_apply_tx_mixer_locked(struct audio_device *adev)
 
 static void openui_us_restore_shared_locked(struct audio_device *adev, snd_device_t snd_device)
 {
-    if (!adev->openui_us_active || !adev->mixer)
+    if (!adev->openui_us_active || !adev->openui_us_rx_pcm || !adev->mixer)
         return;
     if (openui_us_is_earpiece_device(snd_device))
         openui_us_apply_rx_mixer_locked(adev);
@@ -7792,6 +7795,7 @@ static int openui_us_start_locked(struct audio_device *adev)
         .period_count = 4,
         .format = PCM_FORMAT_S16_LE,
     };
+    struct listnode *node;
 
     if (adev->openui_us_active)
         return 0;
@@ -7803,6 +7807,22 @@ static int openui_us_start_locked(struct audio_device *adev)
     }
 
     adev->openui_us_active = true;
+
+    /*
+     * Evict any active speaker-and-handset-stereo stream before starting
+     * ultrasound so its later standby teardown cannot reset EAR_RDAC,
+     * RX_EAR Mode or RX INT0_2 MUX in the middle of Elliptic startup.
+     */
+    list_for_each(node, &adev->usecase_list) {
+        struct audio_usecase *uc = node_to_item(node, struct audio_usecase, list);
+        if (uc->type == PCM_PLAYBACK &&
+            uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO) {
+            ALOGI("%s: moving stereo usecase(%d) off earpiece before ultrasound",
+                  __func__, uc->id);
+            select_devices(adev, uc->id);
+        }
+    }
+
     openui_us_apply_rx_mixer_locked(adev);
     openui_us_apply_tx_mixer_locked(adev);
 
