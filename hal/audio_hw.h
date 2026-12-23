@@ -422,6 +422,7 @@ struct stream_out {
     bool openui_st_pending;         /* the last look wanted the other answer */
     bool openui_st_unsure;          /* this buffer could not look: filter channel 1 */
     bool openui_st_invert;          /* stereo_ear_invert, read at start */
+    bool openui_st_live;            /* select_devices() of a live enter in progress */
     int openui_st_reason;           /* OPENUI_STEREO_* of the last look */
     int openui_st_rotation;
     int openui_st_trim_db;

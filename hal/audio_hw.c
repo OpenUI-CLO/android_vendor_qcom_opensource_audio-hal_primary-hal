@@ -6063,7 +6063,6 @@ enum {
 enum {
     SPK_GUARD_RESTART_NONE = 0,
     SPK_GUARD_RESTART_HOLD = 1,   /* restart needed, keep route unrouted */
-    SPK_GUARD_RESTART_NOHOLD = 2, /* restart needed, keep speaker route active */
 };
 
 /*
@@ -6781,6 +6780,25 @@ static void spk_guard_confirm(struct audio_device *adev, struct stream_out *out,
 }
 
 /*
+ * Speaker and speaker-and-handset-stereo only: true when the figure the
+ * running stream already has (out->openui_guard_db, at its own cap state)
+ * is at least the one of the new device, so it may move without restart.
+ */
+static bool spk_guard_live_ok(const struct stream_out *out, snd_device_t old_snd,
+                              snd_device_t new_snd)
+{
+    int old_cls = spk_guard_class_of(old_snd);
+    int new_cls = spk_guard_class_of(new_snd);
+    int cls, acdb_id, reason;
+
+    if (!((old_cls == SPK_GUARD_CLASS_SPEAKER && new_cls == SPK_GUARD_CLASS_STEREO_EAR) ||
+          (old_cls == SPK_GUARD_CLASS_STEREO_EAR && new_cls == SPK_GUARD_CLASS_SPEAKER)))
+        return false;
+    return spk_guard_class_db(out->openui_guard_cap_state, new_snd,
+                              &cls, &acdb_id, &reason) <= out->openui_guard_db;
+}
+
+/*
  * adev->lock held, just before the snd device of a usecase is replaced
  * (check_usecases_codec_backend() and select_devices(); both have closed
  * its route by then and are about to enable it on the new device). With
@@ -6812,18 +6830,13 @@ static void spk_guard_device_change(const struct audio_usecase *usecase,
     if (old_cls == new_cls && old_db == new_db)
         return;
     /*
-     * Dropping the earpiece leg of speaker-and-handset-stereo keeps the same
-     * speaker backend at equal or higher attenuation (old_db >= new_db). Keep
-     * the speaker route connected so an in-flight pcm_write() finishes instead
-     * of timing out with -EIO; the next out_write() still restarts cleanly.
+     * Speaker <-> speaker-and-handset-stereo share the speaker back end: when
+     * the figure the stream already runs with covers the new device, it moves
+     * live (no restart, no gap). spk_mono_follow() adopts the new class.
      */
-    if (old_cls == SPK_GUARD_CLASS_STEREO_EAR &&
-        new_cls == SPK_GUARD_CLASS_SPEAKER &&
-        old_db >= new_db &&
+    if (spk_guard_live_ok(out, usecase->out_snd_device, new_snd_device) &&
         android_atomic_acquire_load(&out->openui_guard_restart) != SPK_GUARD_RESTART_HOLD) {
-        android_atomic_release_store(SPK_GUARD_RESTART_NOHOLD,
-                                     &out->openui_guard_restart);
-        ALOGI("speaker guard: device change: class(%s -> %s) snd_device(%d: %s -> %d: %s): speaker kept, restart: usecase(%d: %s)",
+        ALOGI("speaker guard: device change: class(%s -> %s) snd_device(%d: %s -> %d: %s): live, figure kept: usecase(%d: %s)",
               spk_guard_class_str(old_cls), spk_guard_class_str(new_cls),
               usecase->out_snd_device,
               platform_get_snd_device_name(usecase->out_snd_device),
@@ -7142,8 +7155,14 @@ static bool spk_mono_follow(struct audio_device *adev, struct stream_out *out)
     spk_mono_route(adev, out);
     if (openui_acdb_requested() &&
         spk_guard_class_of(out->openui_mono_snd) != out->openui_guard_class) {
-        mismatch = true;
-        android_atomic_release_store(1, &out->openui_guard_restart);
+        if (spk_guard_live_ok(out, out->openui_guard_snd, out->openui_mono_snd)) {
+            /* live move between speaker and the stereo: same figure, new class */
+            out->openui_guard_class = spk_guard_class_of(out->openui_mono_snd);
+            out->openui_guard_snd = out->openui_mono_snd;
+        } else {
+            mismatch = true;
+            android_atomic_release_store(1, &out->openui_guard_restart);
+        }
     }
     pthread_mutex_unlock(&adev->lock);
     if (mismatch)
@@ -7324,6 +7343,26 @@ static struct audio_usecase *openui_stereo_usecase(struct audio_device *adev,
     return uc;
 }
 
+/*
+ * adev->lock held: move a running usecase between speaker and
+ * speaker-and-handset-stereo with select_devices(), holding an extra
+ * reference on the speaker device and on its usecase route meanwhile, so
+ * that PRI_MI2S_RX and the amplifier never stop: only the earpiece leg
+ * comes or goes.
+ */
+static void openui_stereo_move_live(struct audio_device *adev, struct audio_usecase *uc)
+{
+    char path[MIXER_PATH_MAX_LENGTH];
+
+    strlcpy(path, use_case_table[uc->id], sizeof(path));
+    platform_add_backend_name(path, SND_DEVICE_OUT_SPEAKER, uc);
+    enable_snd_device(adev, SND_DEVICE_OUT_SPEAKER);
+    audio_route_apply_and_update_path(adev->audio_route, path);
+    select_devices(adev, uc->id);
+    audio_route_reset_and_update_path(adev->audio_route, path);
+    disable_snd_device(adev, SND_DEVICE_OUT_SPEAKER);
+}
+
 bool openui_stereo_wanted(struct audio_device *adev, struct stream_out *out)
 {
     const struct audio_usecase *uc;
@@ -7333,7 +7372,8 @@ bool openui_stereo_wanted(struct audio_device *adev, struct stream_out *out)
     uc = openui_stereo_usecase(adev, out);
     if (uc == NULL ||
         (uc->out_snd_device != SND_DEVICE_NONE &&
-         uc->out_snd_device != SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO))
+         uc->out_snd_device != SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO &&
+         !(out->openui_st_live && uc->out_snd_device == SND_DEVICE_OUT_SPEAKER)))
         return false;
     return openui_stereo_check(adev, out) == OPENUI_STEREO_OK;
 }
@@ -7372,6 +7412,7 @@ static void openui_stereo_stream_init(struct stream_out *out)
     out->openui_st_pending = false;
     out->openui_st_unsure = false;
     out->openui_st_invert = false;
+    out->openui_st_live = false;
     out->openui_st_reason = OPENUI_STEREO_STANDBY;
     out->openui_st_rotation = -1;
     out->openui_st_trim_db = OPENUI_STEREO_TRIM_DEFAULT_DB;
@@ -7446,6 +7487,7 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
 {
     const struct audio_usecase *uc;
     const bool was_unsure = out->openui_st_unsure;
+    const bool was_on = out->openui_st_on;
     bool want, mono, swap;
     int64_t now;
 
@@ -7467,7 +7509,14 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
     want = out->openui_st_reason == OPENUI_STEREO_OK;
     mono = openui_stereo_mono_for(adev->openui_rotation);
     swap = mono ? false : openui_stereo_swap_for(adev->openui_rotation, out->openui_st_invert);
-    if (want && out->openui_st_on &&
+    if (want && out->openui_st_on && !was_on) {
+        /* moved onto the combination live by another thread: fresh DSP state */
+        out->openui_st_rotation = adev->openui_rotation;
+        openui_stereo_dsp_init(&out->openui_st_dsp, mono, swap,
+                               out->openui_st_trim_db, out->openui_st_delay_ms);
+        ALOGI("OpenUI stereo: live: off -> on (moved) rotation(%d): usecase(%d: %s)",
+              out->openui_st_rotation, out->usecase, use_case_table[out->usecase]);
+    } else if (want && out->openui_st_on &&
         (mono != out->openui_st_dsp.mono || swap != out->openui_st_dsp.swap ||
          out->openui_st_rotation != adev->openui_rotation)) {
         /* orientation change: the devices stay, only mono/swap updates in place */
@@ -7500,6 +7549,35 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
     out->openui_st_restart_ns = now;
     out->openui_st_last_want = want ? 1 : 0;
     out->openui_st_restarts++;
+    /*
+     * Speaker <-> stereo with the figure already covering the new device:
+     * move the running stream live (the speaker back end keeps playing).
+     */
+    if (uc != NULL && openui_acdb_requested() &&
+        android_atomic_acquire_load(&out->openui_guard_restart) == SPK_GUARD_RESTART_NONE &&
+        spk_guard_live_ok(out, uc->out_snd_device,
+                          want ? SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO
+                               : SND_DEVICE_OUT_SPEAKER)) {
+        out->openui_st_live = want;
+        openui_stereo_move_live(adev, (struct audio_usecase *)uc);
+        out->openui_st_live = false;
+        uc = openui_stereo_usecase(adev, out);
+        if (uc != NULL &&
+            android_atomic_acquire_load(&out->openui_guard_restart) == SPK_GUARD_RESTART_NONE &&
+            (uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO) == want) {
+            out->openui_st_on = want;
+            out->openui_st_pending = false;
+            out->openui_st_rotation = adev->openui_rotation;
+            openui_stereo_dsp_init(&out->openui_st_dsp, mono, swap,
+                                   out->openui_st_trim_db, out->openui_st_delay_ms);
+            ALOGI("OpenUI stereo: live: %s -> %s (%s) rotation(%d): usecase(%d: %s)",
+                  want ? "off" : "on", want ? "on" : "off",
+                  openui_stereo_reason_str(out->openui_st_reason), adev->openui_rotation,
+                  out->usecase, use_case_table[out->usecase]);
+            pthread_mutex_unlock(&adev->lock);
+            return;
+        }
+    }
     ALOGI("OpenUI stereo: restart: %s -> %s (%s) rotation(%d): usecase(%d: %s)",
           out->openui_st_on ? "on" : "off", want ? "on" : "off",
           openui_stereo_reason_str(out->openui_st_reason), adev->openui_rotation,
@@ -7847,7 +7925,7 @@ static int openui_us_start_locked(struct audio_device *adev)
             uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO) {
             ALOGI("%s: moving stereo usecase(%d) off earpiece before ultrasound",
                   __func__, uc->id);
-            select_devices(adev, uc->id);
+            openui_stereo_move_live(adev, uc);
         }
     }
 
@@ -7935,6 +8013,30 @@ static void openui_us_stop_locked(struct audio_device *adev)
 
     adev->openui_us_active = false;
     ALOGI("%s: OpenUI ultrasound proximity stopped", __func__);
+
+    /*
+     * Give the earpiece back to running speaker streams from here, not from
+     * their writer: select_devices() takes ~80 ms, about the whole DSP
+     * buffer, and would underrun if done inside out_write().
+     */
+    struct listnode *node;
+    list_for_each(node, &adev->usecase_list) {
+        struct audio_usecase *uc = node_to_item(node, struct audio_usecase, list);
+        struct stream_out *out = uc->stream.out;
+
+        if (uc->type != PCM_PLAYBACK || out == NULL || !out->started ||
+            uc->out_snd_device != SND_DEVICE_OUT_SPEAKER ||
+            android_atomic_acquire_load(&out->openui_guard_restart) != SPK_GUARD_RESTART_NONE ||
+            !spk_guard_live_ok(out, SND_DEVICE_OUT_SPEAKER,
+                               SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO) ||
+            openui_stereo_check(adev, out) != OPENUI_STEREO_OK)
+            continue;
+        out->openui_st_live = true;
+        openui_stereo_move_live(adev, uc);
+        out->openui_st_live = false;
+        ALOGI("%s: stereo usecase(%d) back on earpiece: %s", __func__, uc->id,
+              platform_get_snd_device_name(uc->out_snd_device));
+    }
 }
 
 static void *openui_us_thread_fn(void *arg)
