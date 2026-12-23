@@ -49,6 +49,7 @@ enum {
     OPENUI_STEREO_USECASE,   /* not a deep buffer / low latency PCM stream, or another kind of usecase is active */
     OPENUI_STEREO_FORMAT,    /* not 16 bit stereo PCM at 48 kHz */
     OPENUI_STEREO_DEVICE,    /* a playback stream not on the speaker alone */
+    OPENUI_STEREO_ULTRASOUND,/* ultrasound proximity owns RX INT0_2 */
     /* only for the logs and the dump */
     OPENUI_STEREO_PENDING,   /* allowed, the stream has not moved yet */
     OPENUI_STEREO_STANDBY,
@@ -72,6 +73,7 @@ static inline const char *openui_stereo_reason_str(int reason)
     case OPENUI_STEREO_USECASE: return "usecase";
     case OPENUI_STEREO_FORMAT: return "format";
     case OPENUI_STEREO_DEVICE: return "device";
+    case OPENUI_STEREO_ULTRASOUND: return "ultrasound";
     case OPENUI_STEREO_PENDING: return "pending";
     case OPENUI_STEREO_STANDBY: return "standby";
     default: return "unknown";
@@ -95,6 +97,7 @@ struct openui_stereo_in {
     bool pcm16_stereo;
     uint32_t sample_rate;
     bool device_ok;
+    bool ultrasound;
 };
 
 /* Milliseconds still to wait after the last call end; 0 when none. */
@@ -126,6 +129,8 @@ static inline int openui_stereo_decide(const struct openui_stereo_in *in)
         return OPENUI_STEREO_VOIP;
     if (in->capture)
         return OPENUI_STEREO_CAPTURE;
+    if (in->ultrasound)
+        return OPENUI_STEREO_ULTRASOUND;
     if (openui_stereo_wait_left_ms(in->now_ns, in->call_end_ns) > 0)
         return OPENUI_STEREO_WAIT;
     if (!in->usecase_ok)

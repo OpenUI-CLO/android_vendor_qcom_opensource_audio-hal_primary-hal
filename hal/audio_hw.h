@@ -796,6 +796,15 @@ struct audio_device {
     /* OpenUI: hostless PRI_MI2S_TX VI feedback for TFA9874 TFADSP protection. */
     struct pcm *openui_vi_pcm;
     int openui_vi_refcnt;
+    /* OpenUI: Elliptic ultrasound proximity engine (RX1/TX4 hostless). */
+    bool openui_us_active;
+    bool openui_us_cal_loaded;
+    struct pcm *openui_us_rx_pcm;
+    struct pcm *openui_us_tx_pcm;
+    int openui_us_srv_fd;
+    int openui_us_stop_pipe[2];
+    pthread_t openui_us_thread;
+    bool openui_us_thread_running;
 };
 
 struct audio_patch_record {

@@ -61,6 +61,9 @@
 #include <dlfcn.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include <log/log.h>
 #include <cutils/trace.h>
@@ -1185,6 +1188,10 @@ static snd_device_t openui_stereo_derive(struct audio_device *adev,
 static bool openui_tfa_vi_is_speaker(snd_device_t snd_device);
 static void openui_tfa_vi_start(struct audio_device *adev);
 static void openui_tfa_vi_stop(struct audio_device *adev);
+static void openui_us_init(struct audio_device *adev);
+static void openui_us_deinit(struct audio_device *adev);
+static void openui_us_stop_locked(struct audio_device *adev);
+static void openui_us_restore_shared_locked(struct audio_device *adev, snd_device_t snd_device);
 
 int enable_audio_route(struct audio_device *adev,
                        struct audio_usecase *usecase)
@@ -1569,6 +1576,8 @@ int disable_snd_device(struct audio_device *adev,
             if (openui_tfa_vi_is_speaker(snd_device))
                 openui_tfa_vi_stop(adev);
             audio_route_reset_and_update_path(adev->audio_route, device_name);
+            if (adev->openui_us_active)
+                openui_us_restore_shared_locked(adev, snd_device);
         }
 
         if (snd_device == SND_DEVICE_OUT_BT_A2DP) {
@@ -7239,6 +7248,7 @@ static int openui_stereo_check(struct audio_device *adev, struct stream_out *out
     in.call = voice_is_in_call_or_call_screen(adev);
     in.voip = voice_extn_compress_voip_is_active(adev);
     in.capture = adev_get_active_input(adev) != NULL;
+    in.ultrasound = adev->openui_us_active;
     in.rotation = adev->openui_rotation;
     in.screen_off = adev->screen_off;
     in.now_ns = openui_boottime_ns();
@@ -7635,6 +7645,398 @@ static void openui_tfa_vi_stop(struct audio_device *adev)
         free(uc_info_tx);
     }
     ALOGI("%s: OpenUI: TFA VI feedback stopped", __func__);
+}
+
+/*
+ * OpenUI: Elliptic ultrasound proximity control (RX1/TX4 hostless, ADSP
+ * static Elliptic engine). Driven over an abstract Unix stream socket by
+ * hal_sensors_default so audio routing and stereo coexistence stay under
+ * adev->lock inside hal_audio_default.
+ */
+#define OPENUI_US_SOCK_NAME "openui_ultrasound"
+#define OPENUI_US_CAL_V2_PATH "/mnt/vendor/persist/audio/us_cal_v2"
+#define OPENUI_US_PCM_RX_DEV 41
+#define OPENUI_US_PCM_TX_DEV 42
+#define OPENUI_US_MODE_PROXIMITY 672
+
+static int openui_us_set_enum(struct mixer *m, const char *name, const char *val)
+{
+    struct mixer_ctl *c = mixer_get_ctl_by_name(m, name);
+    if (!c) {
+        ALOGW("%s: missing mixer ctl '%s'", __func__, name);
+        return -ENOENT;
+    }
+    int rc = mixer_ctl_set_enum_by_string(c, val);
+    if (rc < 0)
+        ALOGW("%s: set '%s'='%s' failed (%d)", __func__, name, val, rc);
+    return rc;
+}
+
+static int openui_us_set_int(struct mixer *m, const char *name, int val)
+{
+    struct mixer_ctl *c = mixer_get_ctl_by_name(m, name);
+    if (!c) {
+        ALOGW("%s: missing mixer ctl '%s'", __func__, name);
+        return -ENOENT;
+    }
+    int rc = mixer_ctl_set_value(c, 0, val);
+    if (rc < 0)
+        ALOGW("%s: set '%s'=%d failed (%d)", __func__, name, val, rc);
+    return rc;
+}
+
+static void openui_us_load_cal_locked(struct audio_device *adev)
+{
+    if (adev->openui_us_cal_loaded || !adev->mixer)
+        return;
+    FILE *f = fopen(OPENUI_US_CAL_V2_PATH, "r");
+    if (!f) {
+        ALOGW("%s: cannot open %s (%d)", __func__, OPENUI_US_CAL_V2_PATH, errno);
+        return;
+    }
+    uint8_t buf[512];
+    size_t n = 0;
+    unsigned int v = 0;
+    while (n < sizeof(buf) && fscanf(f, "%x", &v) == 1)
+        buf[n++] = (uint8_t)v;
+    fclose(f);
+    if (n == 0)
+        return;
+    struct mixer_ctl *c = mixer_get_ctl_by_name(adev->mixer, "Ultrasound Calibration Ext Data");
+    if (c) {
+        int rc = mixer_ctl_set_array(c, buf, n);
+        if (rc == 0) {
+            adev->openui_us_cal_loaded = true;
+            ALOGI("%s: loaded ultrasound calibration (%zu bytes)", __func__, n);
+        } else {
+            ALOGW("%s: set Ultrasound Calibration Ext Data failed (%d)", __func__, rc);
+        }
+    }
+}
+
+static bool openui_us_is_earpiece_device(snd_device_t d)
+{
+    switch (d) {
+    case SND_DEVICE_OUT_HANDSET:
+    case SND_DEVICE_OUT_VOICE_HANDSET:
+    case SND_DEVICE_OUT_VOICE_HAC_HANDSET:
+    case SND_DEVICE_OUT_VOICE_TTY_HCO_HANDSET:
+    case SND_DEVICE_OUT_ANC_HANDSET:
+    case SND_DEVICE_OUT_HANDSET_STEREO:
+    case SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool openui_us_earpiece_in_use_locked(struct audio_device *adev)
+{
+    static const snd_device_t ear_devs[] = {
+        SND_DEVICE_OUT_HANDSET,
+        SND_DEVICE_OUT_VOICE_HANDSET,
+        SND_DEVICE_OUT_VOICE_HAC_HANDSET,
+        SND_DEVICE_OUT_VOICE_TTY_HCO_HANDSET,
+        SND_DEVICE_OUT_ANC_HANDSET,
+        SND_DEVICE_OUT_HANDSET_STEREO,
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(ear_devs); i++) {
+        if (ear_devs[i] < SND_DEVICE_MAX && adev->snd_dev_ref_cnt[ear_devs[i]] > 0)
+            return true;
+    }
+    return false;
+}
+
+static void openui_us_apply_rx_mixer_locked(struct audio_device *adev)
+{
+    struct mixer *m = adev->mixer;
+    openui_us_set_enum(m, "RX_CDC_DMA_RX_1 SampleRate", "KHZ_96");
+    openui_us_set_enum(m, "RX_CDC_DMA_RX_1 Channels", "One");
+    openui_us_set_enum(m, "RX_MACRO RX2 MUX", "AIF2_PB");
+    openui_us_set_enum(m, "RX INT0_2 MUX", "RX2");
+    openui_us_set_int(m, "RX_RX0 Mix Digital Volume", 84);
+    openui_us_set_enum(m, "RX INT0 DEM MUX", "CLSH_DSM_OUT");
+    openui_us_set_int(m, "EAR_RDAC Switch", 1);
+    openui_us_set_enum(m, "EAR PA GAIN", "G_6_DB");
+    openui_us_set_enum(m, "RX_EAR Mode", "ON");
+}
+
+static void openui_us_apply_tx_mixer_locked(struct audio_device *adev)
+{
+    struct mixer *m = adev->mixer;
+    openui_us_set_enum(m, "TX_CDC_DMA_TX_4 Channels", "One");
+    openui_us_set_enum(m, "TX_CDC_DMA_TX_4 SampleRate", "KHZ_96");
+    openui_us_set_int(m, "TX_AIF2_CAP Mixer DEC4", 1);
+    openui_us_set_enum(m, "TX DEC4 MUX", "SWR_MIC");
+    openui_us_set_enum(m, "TX SMIC MUX4", "ADC3");
+    openui_us_set_int(m, "ADC3_MIXER Switch", 1);
+    openui_us_set_int(m, "ADC3 Volume", 8);
+}
+
+static void openui_us_restore_shared_locked(struct audio_device *adev, snd_device_t snd_device)
+{
+    if (!adev->openui_us_active || !adev->mixer)
+        return;
+    if (openui_us_is_earpiece_device(snd_device))
+        openui_us_apply_rx_mixer_locked(adev);
+    if (snd_device >= SND_DEVICE_IN_BEGIN && snd_device < SND_DEVICE_IN_END)
+        openui_us_apply_tx_mixer_locked(adev);
+}
+
+static int openui_us_start_locked(struct audio_device *adev)
+{
+    static struct pcm_config cfg = {
+        .channels = 1,
+        .rate = 96000,
+        .period_size = 960,
+        .period_count = 4,
+        .format = PCM_FORMAT_S16_LE,
+    };
+
+    if (adev->openui_us_active)
+        return 0;
+    if (!adev->mixer || adev->card_status == CARD_STATUS_OFFLINE)
+        return -ENODEV;
+    if (!mixer_get_ctl_by_name(adev->mixer, "Ultrasound Rx Port")) {
+        ALOGW("%s: Elliptic kernel mixer controls unavailable", __func__);
+        return -ENODEV;
+    }
+
+    adev->openui_us_active = true;
+    openui_us_apply_rx_mixer_locked(adev);
+    openui_us_apply_tx_mixer_locked(adev);
+
+    openui_us_load_cal_locked(adev);
+    openui_us_set_int(adev->mixer, "Ultrasound ReportNone", 0);
+    openui_us_set_int(adev->mixer, "Ultrasound Suspend", 0);
+    openui_us_set_int(adev->mixer, "Ultrasound Debug Mode", 0);
+    openui_us_set_int(adev->mixer, "Ultrasound Log Level", 0);
+    openui_us_set_int(adev->mixer, "Ultrasound Mode", OPENUI_US_MODE_PROXIMITY);
+    openui_us_set_int(adev->mixer, "Ultrasound Custom Setting 1", 1);
+    openui_us_set_enum(adev->mixer, "Ultrasound Enable", "On");
+
+    adev->openui_us_rx_pcm = pcm_open(adev->snd_card, OPENUI_US_PCM_RX_DEV, PCM_OUT, &cfg);
+    if (!adev->openui_us_rx_pcm || !pcm_is_ready(adev->openui_us_rx_pcm)) {
+        ALOGE("%s: pcm_open(%d) failed: %s", __func__, OPENUI_US_PCM_RX_DEV,
+              adev->openui_us_rx_pcm ? pcm_get_error(adev->openui_us_rx_pcm) : "oom");
+        goto err;
+    }
+    adev->openui_us_tx_pcm = pcm_open(adev->snd_card, OPENUI_US_PCM_TX_DEV, PCM_IN, &cfg);
+    if (!adev->openui_us_tx_pcm || !pcm_is_ready(adev->openui_us_tx_pcm)) {
+        ALOGE("%s: pcm_open(%d) failed: %s", __func__, OPENUI_US_PCM_TX_DEV,
+              adev->openui_us_tx_pcm ? pcm_get_error(adev->openui_us_tx_pcm) : "oom");
+        goto err;
+    }
+    if (pcm_start(adev->openui_us_rx_pcm) < 0) {
+        ALOGE("%s: pcm_start(RX) failed: %s", __func__, pcm_get_error(adev->openui_us_rx_pcm));
+        goto err;
+    }
+    if (pcm_start(adev->openui_us_tx_pcm) < 0) {
+        ALOGE("%s: pcm_start(TX) failed: %s", __func__, pcm_get_error(adev->openui_us_tx_pcm));
+        goto err;
+    }
+    if (openui_us_set_enum(adev->mixer, "Ultrasound Rx Port", "On") < 0)
+        goto err;
+
+    ALOGI("%s: OpenUI ultrasound proximity started (mode=%d)", __func__, OPENUI_US_MODE_PROXIMITY);
+    return 0;
+
+err:
+    openui_us_stop_locked(adev);
+    return -EIO;
+}
+
+static void openui_us_stop_locked(struct audio_device *adev)
+{
+    if (!adev->openui_us_active)
+        return;
+
+    if (adev->mixer) {
+        openui_us_set_enum(adev->mixer, "Ultrasound RampDown", "On");
+        usleep(30000);
+        openui_us_set_enum(adev->mixer, "Ultrasound RampDown", "Off");
+        openui_us_set_enum(adev->mixer, "Ultrasound Rx Port", "Off");
+        openui_us_set_enum(adev->mixer, "Ultrasound Enable", "Off");
+    }
+
+    if (adev->openui_us_tx_pcm) {
+        pcm_close(adev->openui_us_tx_pcm);
+        adev->openui_us_tx_pcm = NULL;
+    }
+    if (adev->openui_us_rx_pcm) {
+        pcm_close(adev->openui_us_rx_pcm);
+        adev->openui_us_rx_pcm = NULL;
+    }
+
+    if (adev->mixer) {
+        openui_us_set_int(adev->mixer, "TX_AIF2_CAP Mixer DEC4", 0);
+        openui_us_set_enum(adev->mixer, "TX DEC4 MUX", "MSM_DMIC");
+        openui_us_set_enum(adev->mixer, "TX SMIC MUX4", "ZERO");
+        if (adev_get_active_input(adev) == NULL)
+            openui_us_set_int(adev->mixer, "ADC3_MIXER Switch", 0);
+
+        openui_us_set_int(adev->mixer, "RX_RX0 Mix Digital Volume", 0);
+        openui_us_set_enum(adev->mixer, "RX INT0_2 MUX", "ZERO");
+        openui_us_set_enum(adev->mixer, "RX_MACRO RX2 MUX", "ZERO");
+        if (!openui_us_earpiece_in_use_locked(adev)) {
+            openui_us_set_enum(adev->mixer, "RX_EAR Mode", "OFF");
+            openui_us_set_int(adev->mixer, "EAR_RDAC Switch", 0);
+            openui_us_set_enum(adev->mixer, "EAR PA GAIN", "G_M18_DB");
+        }
+    }
+
+    adev->openui_us_active = false;
+    ALOGI("%s: OpenUI ultrasound proximity stopped", __func__);
+}
+
+static void *openui_us_thread_fn(void *arg)
+{
+    struct audio_device *adev = (struct audio_device *)arg;
+    int client_fd = -1;
+
+    prctl(PR_SET_NAME, "openui_us_ctl", 0, 0, 0);
+
+    for (;;) {
+        struct pollfd pfds[3];
+        nfds_t nfds = 2;
+        pfds[0].fd = adev->openui_us_stop_pipe[0];
+        pfds[0].events = POLLIN;
+        pfds[1].fd = adev->openui_us_srv_fd;
+        pfds[1].events = POLLIN;
+        if (client_fd >= 0) {
+            pfds[2].fd = client_fd;
+            pfds[2].events = POLLIN;
+            nfds = 3;
+        }
+
+        int rc = poll(pfds, nfds, -1);
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))
+            break;
+
+        if (pfds[1].revents & POLLIN) {
+            int cfd = accept4(adev->openui_us_srv_fd, NULL, NULL, SOCK_CLOEXEC);
+            if (cfd >= 0) {
+                struct ucred cred;
+                socklen_t clen = sizeof(cred);
+                if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 &&
+                    (cred.uid == 1000 || cred.uid == 0)) {
+                    if (client_fd >= 0)
+                        close(client_fd);
+                    client_fd = cfd;
+                } else {
+                    ALOGW("%s: rejected peer uid=%u", __func__,
+                          clen == sizeof(cred) ? cred.uid : (unsigned)-1);
+                    close(cfd);
+                }
+            }
+        }
+
+        if (client_fd >= 0 && nfds == 3 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char cmd = 0;
+            ssize_t n = read(client_fd, &cmd, 1);
+            if (n <= 0) {
+                close(client_fd);
+                client_fd = -1;
+                pthread_mutex_lock(&adev->lock);
+                openui_us_stop_locked(adev);
+                pthread_mutex_unlock(&adev->lock);
+            } else {
+                char ack = 'K';
+                pthread_mutex_lock(&adev->lock);
+                if (cmd == '1') {
+                    if (openui_us_start_locked(adev) < 0)
+                        ack = 'E';
+                } else if (cmd == '0') {
+                    openui_us_stop_locked(adev);
+                } else if (cmd == 'E' && adev->openui_us_active && adev->mixer) {
+                    openui_us_set_int(adev->mixer, "Ultrasound Event", 1);
+                } else {
+                    ack = 'E';
+                }
+                pthread_mutex_unlock(&adev->lock);
+                (void)send(client_fd, &ack, 1, MSG_NOSIGNAL);
+            }
+        }
+    }
+
+    if (client_fd >= 0)
+        close(client_fd);
+    pthread_mutex_lock(&adev->lock);
+    openui_us_stop_locked(adev);
+    pthread_mutex_unlock(&adev->lock);
+    return NULL;
+}
+
+static void openui_us_init(struct audio_device *adev)
+{
+    adev->openui_us_srv_fd = -1;
+    adev->openui_us_stop_pipe[0] = -1;
+    adev->openui_us_stop_pipe[1] = -1;
+
+    if (pipe2(adev->openui_us_stop_pipe, O_CLOEXEC) < 0)
+        return;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        goto err;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    const size_t name_len = sizeof(OPENUI_US_SOCK_NAME) - 1;
+    addr.sun_path[0] = '\0';
+    memcpy(&addr.sun_path[1], OPENUI_US_SOCK_NAME, name_len);
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
+
+    if (bind(fd, (struct sockaddr *)&addr, alen) < 0 || listen(fd, 4) < 0) {
+        ALOGE("%s: bind/listen abstract '@%s' failed (%d)", __func__, OPENUI_US_SOCK_NAME, errno);
+        close(fd);
+        goto err;
+    }
+
+    adev->openui_us_srv_fd = fd;
+    if (pthread_create(&adev->openui_us_thread, NULL, openui_us_thread_fn, adev) != 0) {
+        close(adev->openui_us_srv_fd);
+        adev->openui_us_srv_fd = -1;
+        goto err;
+    }
+    adev->openui_us_thread_running = true;
+    ALOGI("%s: listening on @%s", __func__, OPENUI_US_SOCK_NAME);
+    return;
+
+err:
+    if (adev->openui_us_stop_pipe[0] >= 0) close(adev->openui_us_stop_pipe[0]);
+    if (adev->openui_us_stop_pipe[1] >= 0) close(adev->openui_us_stop_pipe[1]);
+    adev->openui_us_stop_pipe[0] = -1;
+    adev->openui_us_stop_pipe[1] = -1;
+}
+
+static void openui_us_deinit(struct audio_device *adev)
+{
+    if (adev->openui_us_thread_running) {
+        char b = 1;
+        if (adev->openui_us_stop_pipe[1] >= 0)
+            (void)write(adev->openui_us_stop_pipe[1], &b, 1);
+        pthread_join(adev->openui_us_thread, NULL);
+        adev->openui_us_thread_running = false;
+    }
+    if (adev->openui_us_srv_fd >= 0) {
+        close(adev->openui_us_srv_fd);
+        adev->openui_us_srv_fd = -1;
+    }
+    if (adev->openui_us_stop_pipe[0] >= 0) {
+        close(adev->openui_us_stop_pipe[0]);
+        adev->openui_us_stop_pipe[0] = -1;
+    }
+    if (adev->openui_us_stop_pipe[1] >= 0) {
+        close(adev->openui_us_stop_pipe[1]);
+        adev->openui_us_stop_pipe[1] = -1;
+    }
 }
 
 static void openui_stereo_dump_device(int fd, const struct audio_device *adev)
@@ -12241,9 +12643,12 @@ int adev_set_audio_port_config(struct audio_hw_device *dev,
 static int adev_dump(const audio_hw_device_t *device,
                      int fd)
 {
+    const struct audio_device *adev_d = (const struct audio_device *)device;
     spk_guard_dump(fd, "", NULL);
     spk_guard_dump_devices(fd);
-    openui_stereo_dump_device(fd, (const struct audio_device *)device);
+    openui_stereo_dump_device(fd, adev_d);
+    dprintf(fd, "OpenUI ultrasound: active(%d) cal_loaded(%d)\n",
+            adev_d->openui_us_active ? 1 : 0, adev_d->openui_us_cal_loaded ? 1 : 0);
     return 0;
 }
 
@@ -12258,6 +12663,7 @@ static int adev_close(hw_device_t *device)
     pthread_mutex_lock(&adev_init_lock);
 
     if ((--audio_device_ref_count) == 0) {
+        openui_us_deinit(adev);
          if (audio_extn_spkr_prot_is_enabled())
              audio_extn_spkr_prot_deinit();
         audio_extn_battery_properties_listener_deinit();
@@ -12349,8 +12755,11 @@ static void adev_snd_mon_cb(void *cookie, struct str_parms *parms)
             platform_snd_card_update(adev->platform, status);
             audio_extn_fm_set_parameters(adev, parms);
             audio_extn_auto_hal_set_parameters(adev, parms);
-            if (status == CARD_STATUS_OFFLINE)
+            if (status == CARD_STATUS_OFFLINE) {
                 audio_extn_sco_reset_configuration();
+                openui_us_stop_locked(adev);
+                adev->openui_us_cal_loaded = false;
+            }
         } else if (is_ext_device_status) {
             platform_set_parameters(adev->platform, parms);
         }
@@ -12775,6 +13184,7 @@ static int adev_open(const hw_module_t *module, const char *name,
     audio_extn_sound_trigger_update_battery_status(adev->is_charging);
     audio_extn_audiozoom_init();
     pthread_mutex_unlock(&adev->lock);
+    openui_us_init(adev);
     /* Allocate memory for Device config params */
     adev->device_cfg_params = (struct audio_device_config_param*)
                                   calloc(platform_get_max_codec_backend(),
