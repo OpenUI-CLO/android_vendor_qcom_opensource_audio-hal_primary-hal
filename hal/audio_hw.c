@@ -6015,12 +6015,13 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  */
 #define SPK_GUARD_CAP_MAX 31
 /*
- * The same limit while the ACDB is asked for. It was 11, the only cap the
- * calibration had run over, when one figure covered every device. With a
- * figure per kind of device, each 60 dB until it is lowered step by step
- * at the cap in use, the limit is the one of the boots without the ACDB.
+ * With ACDB full calibration and live PRI_MI2S_TX VI feedback active,
+ * TFADSP protects the speaker (excursion + thermal limiting), allowing
+ * ampgain_cap up to 255 (stock container gain + boost). Without ACDB,
+ * without full cut, or if VI feedback fails to start (openui_vi_refcnt == 0),
+ * any cap above SPK_GUARD_CAP_MAX (31) falls back to fail-safe attenuation.
  */
-#define SPK_GUARD_CAP_MAX_ACDB 31
+#define SPK_GUARD_CAP_MAX_ACDB 255
 #define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
 
 /* What spk_guard_read_cap() found */
@@ -6150,6 +6151,17 @@ static int32_t spk_guard_gain(int32_t db)
  * digits, with or without its newline, counts; anything else is BAD.
  * *val is the number read, or -1; *err the errno of a failed open or read.
  */
+static bool openui_tfa_vi_enabled(void);
+
+static int spk_guard_cap_limit(void)
+{
+    if (openui_acdb_requested() && openui_cut_state > 0 &&
+        strcmp(openui_acdb_cut_requested(), "full") == 0 &&
+        openui_tfa_vi_enabled())
+        return SPK_GUARD_CAP_MAX_ACDB;
+    return SPK_GUARD_CAP_MAX;
+}
+
 static int spk_guard_read_cap(int *val, int *err)
 {
     char buf[16];
@@ -6181,7 +6193,7 @@ static int spk_guard_read_cap(int *val, int *err)
         v = v * 10 + (buf[i] - '0');
     }
     *val = v;
-    return v <= (openui_acdb_requested() ? SPK_GUARD_CAP_MAX_ACDB : SPK_GUARD_CAP_MAX)
+    return v <= spk_guard_cap_limit()
             ? SPK_GUARD_CAP_OK : SPK_GUARD_CAP_OVER;
 }
 
@@ -6408,7 +6420,7 @@ static const char *spk_guard_devices_str(char *buf, size_t len)
     snprintf(buf, len, "speaker(%d) earpiece(%d) wired(%d) combo(%d) stereo_ear(%d) other(%d) first(%d) speaker_min(%d) cap_limit(%d)",
              spk_guard_spk_db, spk_guard_ear_db, spk_guard_hph_db,
              spk_guard_combo_db(), spk_guard_stereo_ear_db(), SPK_GUARD_ACDB_DEFAULT_DB,
-             spk_guard_req_db, SPK_GUARD_ACDB_SPK_MIN_DB, SPK_GUARD_CAP_MAX_ACDB);
+             spk_guard_req_db, SPK_GUARD_ACDB_SPK_MIN_DB, spk_guard_cap_limit());
     return buf;
 }
 
@@ -6722,7 +6734,22 @@ static void spk_guard_confirm(struct audio_device *adev, struct stream_out *out,
     uc = get_usecase_from_list(adev, out->usecase);
     if (uc != NULL && uc->type == PCM_PLAYBACK && uc->stream.out == out)
         snd_device = uc->out_snd_device;
-    db = spk_guard_class_db(out->openui_guard_cap_state, snd_device,
+    int cap_state = out->openui_guard_cap_state;
+    const int cls_peek = spk_guard_class_of(snd_device);
+
+    if (cap_state == SPK_GUARD_CAP_OK &&
+        out->openui_guard_cap_val > SPK_GUARD_CAP_MAX &&
+        adev->openui_vi_refcnt <= 0 &&
+        (cls_peek == SPK_GUARD_CLASS_SPEAKER ||
+         cls_peek == SPK_GUARD_CLASS_COMBO ||
+         cls_peek == SPK_GUARD_CLASS_STEREO_EAR)) {
+        cap_state = SPK_GUARD_CAP_OVER;
+        out->openui_guard_cap_state = SPK_GUARD_CAP_OVER;
+        ALOGW("speaker guard: ampgain_cap(%d) > %d without active VI feedback, forcing %d dB",
+              out->openui_guard_cap_val, SPK_GUARD_CAP_MAX,
+              SPK_GUARD_ACDB_DEFAULT_DB);
+    }
+    db = spk_guard_class_db(cap_state, snd_device,
                             &cls, &acdb_id, &reason);
     if (db > first_db) {
         spk_guard_silence(out->format, buffer, bytes);
