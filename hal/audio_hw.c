@@ -6213,6 +6213,26 @@ static int spk_guard_read_cap(int *val, int *err)
 }
 
 /*
+ * OpenUI: calls and compress VoIP play inside the ADSP, where the guard
+ * cannot attenuate them. Without the ACDB there is no TFADSP and no VI
+ * feedback, so they are only allowed while the kernel cap is read at
+ * SPK_GUARD_CAP_MAX or less.
+ */
+bool openui_speaker_cap_unsafe(void)
+{
+    int val, err, state;
+
+    if (openui_acdb_requested())
+        return false;
+    state = spk_guard_read_cap(&val, &err);
+    if (state == SPK_GUARD_CAP_OK)
+        return false;
+    ALOGE("OpenUI: speaker unprotected: acdb(off) ampgain_cap(%d) state(%d) errno(%d)",
+          val, state, err);
+    return true;
+}
+
+/*
  * The figure in force for a cap in this state: what was asked for only
  * with the cap read within the limit (31, with or without the ACDB);
  * otherwise 60 dB with the ACDB asked

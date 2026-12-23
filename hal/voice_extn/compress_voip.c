@@ -725,6 +725,12 @@ static int voip_start_call(struct audio_device *adev,
 
     ALOGD("%s: enter", __func__);
 
+    /* OpenUI: compress VoIP plays inside the ADSP, see openui_speaker_cap_unsafe(). */
+    if (openui_speaker_cap_unsafe()) {
+        ALOGE("OpenUI: compress VoIP refused: speaker unprotected without ACDB");
+        return -ENOSYS;
+    }
+
     uc_info = get_usecase_from_list(adev, USECASE_COMPRESS_VOIP_CALL);
     if (uc_info == NULL) {
         ALOGV("%s: voip usecase is added to the list", __func__);

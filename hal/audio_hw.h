@@ -839,6 +839,7 @@ bool is_offload_usecase(audio_usecase_t uc_id);
  * not, libacdbloader is not even loaded. See the speaker guard in audio_hw.c.
  */
 bool openui_acdb_requested(void);
+bool openui_speaker_cap_unsafe(void);
 
 /*
  * OpenUI (h4-3c2): the part of the ACDB asked for in this boot,
