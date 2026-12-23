@@ -6059,6 +6059,13 @@ enum {
     SPK_GUARD_REASON_ACDB_ID, /* not the acdb id the figure was checked with */
 };
 
+/* openui_guard_restart states */
+enum {
+    SPK_GUARD_RESTART_NONE = 0,
+    SPK_GUARD_RESTART_HOLD = 1,   /* restart needed, keep route unrouted */
+    SPK_GUARD_RESTART_NOHOLD = 2, /* restart needed, keep speaker route active */
+};
+
 /*
  * The figure the property of this mode asks for; set once by
  * spk_guard_init(). With the ACDB asked for, the largest of the three
@@ -6804,7 +6811,27 @@ static void spk_guard_device_change(const struct audio_usecase *usecase,
                                 &new_cls, &acdb_id, &reason);
     if (old_cls == new_cls && old_db == new_db)
         return;
-    android_atomic_release_store(1, &out->openui_guard_restart);
+    /*
+     * Dropping the earpiece leg of speaker-and-handset-stereo keeps the same
+     * speaker backend at equal or higher attenuation (old_db >= new_db). Keep
+     * the speaker route connected so an in-flight pcm_write() finishes instead
+     * of timing out with -EIO; the next out_write() still restarts cleanly.
+     */
+    if (old_cls == SPK_GUARD_CLASS_STEREO_EAR &&
+        new_cls == SPK_GUARD_CLASS_SPEAKER &&
+        old_db >= new_db &&
+        android_atomic_acquire_load(&out->openui_guard_restart) != SPK_GUARD_RESTART_HOLD) {
+        android_atomic_release_store(SPK_GUARD_RESTART_NOHOLD,
+                                     &out->openui_guard_restart);
+        ALOGI("speaker guard: device change: class(%s -> %s) snd_device(%d: %s -> %d: %s): speaker kept, restart: usecase(%d: %s)",
+              spk_guard_class_str(old_cls), spk_guard_class_str(new_cls),
+              usecase->out_snd_device,
+              platform_get_snd_device_name(usecase->out_snd_device),
+              new_snd_device, platform_get_snd_device_name(new_snd_device),
+              usecase->id, use_case_table[usecase->id]);
+        return;
+    }
+    android_atomic_release_store(SPK_GUARD_RESTART_HOLD, &out->openui_guard_restart);
     ALOGW("speaker guard: device change: class(%s -> %s) snd_device(%d: %s -> %d: %s): route held, restart: usecase(%d: %s)",
           spk_guard_class_str(old_cls), spk_guard_class_str(new_cls),
           usecase->out_snd_device,
@@ -6826,7 +6853,8 @@ static bool spk_guard_route_held(const struct audio_usecase *usecase)
     if (!openui_acdb_requested() || usecase->type != PCM_PLAYBACK)
         return false;
     out = usecase->stream.out;
-    if (out == NULL || android_atomic_acquire_load(&out->openui_guard_restart) == 0)
+    if (out == NULL ||
+        android_atomic_acquire_load(&out->openui_guard_restart) != SPK_GUARD_RESTART_HOLD)
         return false;
     android_atomic_inc(&spk_guard_route_held_count);
     ALOGW("speaker guard: route not enabled, restart pending: usecase(%d: %s)",
@@ -8231,7 +8259,10 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         if (ret != 0) {
             openui_start_failed(out, ret);
             /* OpenUI stereo: it may have been the combination that failed */
-            if (openui_stereo_check(adev, out) == OPENUI_STEREO_OK)
+            if (out->card_status != CARD_STATUS_OFFLINE &&
+                adev->card_status != CARD_STATUS_OFFLINE &&
+                ret != -ENETRESET &&
+                openui_stereo_check(adev, out) == OPENUI_STEREO_OK)
                 openui_stereo_failed(adev, out, "stream start", ret);
             out->standby = true;
             pthread_mutex_unlock(&adev->lock);
@@ -8527,7 +8558,14 @@ exit:
     /* OpenUI stereo: a running stream on the combination could not write */
     if (ret != 0 && !out->standby && out->openui_st_on) {
         pthread_mutex_lock(&adev->lock);
-        openui_stereo_failed(adev, out, "write", (int)ret);
+        if (out->card_status != CARD_STATUS_OFFLINE &&
+            adev->card_status != CARD_STATUS_OFFLINE &&
+            android_atomic_acquire_load(&out->openui_guard_restart) == SPK_GUARD_RESTART_NONE) {
+            const struct audio_usecase *st_uc = openui_stereo_usecase(adev, out);
+            if (st_uc != NULL &&
+                st_uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO)
+                openui_stereo_failed(adev, out, "write", (int)ret);
+        }
         pthread_mutex_unlock(&adev->lock);
     }
     pthread_mutex_unlock(&out->lock);
