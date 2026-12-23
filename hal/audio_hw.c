@@ -12882,6 +12882,42 @@ void adev_on_battery_status_changed(bool charging)
     pthread_mutex_unlock(&adev->lock);
 }
 
+#ifdef __LP64__
+/*
+ * Register AOSP AIDL IBluetoothAudioProviderFactory/default inside the
+ * audio HAL process so audio.bluetooth.default shares the same in-process
+ * BluetoothAudioSessionControl singleton (CLO's audio-impl entry point
+ * returns STATUS_UNKNOWN_ERROR).
+ */
+static void openui_bt_audio_init(void)
+{
+    static bool done = false;
+    void *handle;
+    int (*reg_fn)(void);
+
+    if (done)
+        return;
+    done = true;
+
+    handle = dlopen("libopenui_btaudio_reg.so", RTLD_NOW);
+    if (!handle) {
+        ALOGW("%s: dlopen(libopenui_btaudio_reg.so) failed: %s",
+              __func__, dlerror());
+        return;
+    }
+    reg_fn = (int (*)(void))dlsym(handle, "openui_register_bt_audio_hal");
+    if (!reg_fn) {
+        ALOGE("%s: dlsym(openui_register_bt_audio_hal) failed: %s",
+              __func__, dlerror());
+        return;
+    }
+    if (reg_fn() != 0)
+        ALOGE("%s: failed to register Bluetooth Audio AIDL HAL", __func__);
+}
+#else
+static void openui_bt_audio_init(void) {}
+#endif
+
 static int adev_open(const hw_module_t *module, const char *name,
                      hw_device_t **device)
 {
@@ -13205,6 +13241,7 @@ static int adev_open(const hw_module_t *module, const char *name,
     audio_extn_audiozoom_init();
     pthread_mutex_unlock(&adev->lock);
     openui_us_init(adev);
+    openui_bt_audio_init();
     /* Allocate memory for Device config params */
     adev->device_cfg_params = (struct audio_device_config_param*)
                                   calloc(platform_get_max_codec_backend(),
