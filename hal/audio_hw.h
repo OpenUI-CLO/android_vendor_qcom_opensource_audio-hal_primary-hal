@@ -422,6 +422,7 @@ struct stream_out {
     bool openui_st_pending;         /* the last look wanted the other answer */
     bool openui_st_unsure;          /* this buffer could not look: filter channel 1 */
     bool openui_st_invert;          /* stereo_ear_invert, read at start */
+    bool openui_st_live;            /* select_devices() of a live enter in progress */
     int openui_st_reason;           /* OPENUI_STEREO_* of the last look */
     int openui_st_rotation;
     int openui_st_trim_db;
@@ -796,6 +797,15 @@ struct audio_device {
     /* OpenUI: hostless PRI_MI2S_TX VI feedback for TFA9874 TFADSP protection. */
     struct pcm *openui_vi_pcm;
     int openui_vi_refcnt;
+    /* OpenUI: Elliptic ultrasound proximity engine (RX1/TX4 hostless). */
+    bool openui_us_active;
+    bool openui_us_cal_loaded;
+    struct pcm *openui_us_rx_pcm;
+    struct pcm *openui_us_tx_pcm;
+    int openui_us_srv_fd;
+    int openui_us_stop_pipe[2];
+    pthread_t openui_us_thread;
+    bool openui_us_thread_running;
 };
 
 struct audio_patch_record {

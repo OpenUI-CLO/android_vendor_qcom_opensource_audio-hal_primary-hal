@@ -61,6 +61,9 @@
 #include <dlfcn.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include <log/log.h>
 #include <cutils/trace.h>
@@ -1185,6 +1188,10 @@ static snd_device_t openui_stereo_derive(struct audio_device *adev,
 static bool openui_tfa_vi_is_speaker(snd_device_t snd_device);
 static void openui_tfa_vi_start(struct audio_device *adev, snd_device_t snd_device);
 static void openui_tfa_vi_stop(struct audio_device *adev, snd_device_t snd_device);
+static void openui_us_init(struct audio_device *adev);
+static void openui_us_deinit(struct audio_device *adev);
+static void openui_us_stop_locked(struct audio_device *adev);
+static void openui_us_restore_shared_locked(struct audio_device *adev, snd_device_t snd_device);
 
 int enable_audio_route(struct audio_device *adev,
                        struct audio_usecase *usecase)
@@ -1569,6 +1576,8 @@ int disable_snd_device(struct audio_device *adev,
             if (openui_tfa_vi_is_speaker(snd_device))
                 openui_tfa_vi_stop(adev, snd_device);
             audio_route_reset_and_update_path(adev->audio_route, device_name);
+            if (adev->openui_us_active)
+                openui_us_restore_shared_locked(adev, snd_device);
         }
 
         if (snd_device == SND_DEVICE_OUT_BT_A2DP) {
@@ -6793,6 +6802,25 @@ static void spk_guard_confirm(struct audio_device *adev, struct stream_out *out,
 }
 
 /*
+ * Speaker and speaker-and-handset-stereo only: true when the figure the
+ * running stream already has (out->openui_guard_db, at its own cap state)
+ * is at least the one of the new device, so it may move without restart.
+ */
+static bool spk_guard_live_ok(const struct stream_out *out, snd_device_t old_snd,
+                              snd_device_t new_snd)
+{
+    int old_cls = spk_guard_class_of(old_snd);
+    int new_cls = spk_guard_class_of(new_snd);
+    int cls, acdb_id, reason;
+
+    if (!((old_cls == SPK_GUARD_CLASS_SPEAKER && new_cls == SPK_GUARD_CLASS_STEREO_EAR) ||
+          (old_cls == SPK_GUARD_CLASS_STEREO_EAR && new_cls == SPK_GUARD_CLASS_SPEAKER)))
+        return false;
+    return spk_guard_class_db(out->openui_guard_cap_state, new_snd,
+                              &cls, &acdb_id, &reason) <= out->openui_guard_db;
+}
+
+/*
  * adev->lock held, just before the snd device of a usecase is replaced
  * (check_usecases_codec_backend() and select_devices(); both have closed
  * its route by then and are about to enable it on the new device). With
@@ -6823,6 +6851,21 @@ static void spk_guard_device_change(const struct audio_usecase *usecase,
                                 &new_cls, &acdb_id, &reason);
     if (old_cls == new_cls && old_db == new_db)
         return;
+    /*
+     * Speaker <-> speaker-and-handset-stereo share the speaker back end: when
+     * the figure the stream already runs with covers the new device, it moves
+     * live (no restart, no gap). spk_mono_follow() adopts the new class.
+     */
+    if (spk_guard_live_ok(out, usecase->out_snd_device, new_snd_device) &&
+        android_atomic_acquire_load(&out->openui_guard_restart) != SPK_GUARD_RESTART_HOLD) {
+        ALOGI("speaker guard: device change: class(%s -> %s) snd_device(%d: %s -> %d: %s): live, figure kept: usecase(%d: %s)",
+              spk_guard_class_str(old_cls), spk_guard_class_str(new_cls),
+              usecase->out_snd_device,
+              platform_get_snd_device_name(usecase->out_snd_device),
+              new_snd_device, platform_get_snd_device_name(new_snd_device),
+              usecase->id, use_case_table[usecase->id]);
+        return;
+    }
     android_atomic_release_store(SPK_GUARD_RESTART_HOLD, &out->openui_guard_restart);
     ALOGW("speaker guard: device change: class(%s -> %s) snd_device(%d: %s -> %d: %s): route held, restart: usecase(%d: %s)",
           spk_guard_class_str(old_cls), spk_guard_class_str(new_cls),
@@ -7134,8 +7177,14 @@ static bool spk_mono_follow(struct audio_device *adev, struct stream_out *out)
     spk_mono_route(adev, out);
     if (openui_acdb_requested() &&
         spk_guard_class_of(out->openui_mono_snd) != out->openui_guard_class) {
-        mismatch = true;
-        android_atomic_release_store(1, &out->openui_guard_restart);
+        if (spk_guard_live_ok(out, out->openui_guard_snd, out->openui_mono_snd)) {
+            /* live move between speaker and the stereo: same figure, new class */
+            out->openui_guard_class = spk_guard_class_of(out->openui_mono_snd);
+            out->openui_guard_snd = out->openui_mono_snd;
+        } else {
+            mismatch = true;
+            android_atomic_release_store(1, &out->openui_guard_restart);
+        }
     }
     pthread_mutex_unlock(&adev->lock);
     if (mismatch)
@@ -7268,6 +7317,7 @@ static int openui_stereo_check(struct audio_device *adev, struct stream_out *out
     in.call = voice_is_in_call_or_call_screen(adev);
     in.voip = voice_extn_compress_voip_is_active(adev);
     in.capture = adev_get_active_input(adev) != NULL;
+    in.ultrasound = adev->openui_us_active;
     in.rotation = adev->openui_rotation;
     in.screen_off = adev->screen_off;
     in.now_ns = openui_boottime_ns();
@@ -7315,6 +7365,26 @@ static struct audio_usecase *openui_stereo_usecase(struct audio_device *adev,
     return uc;
 }
 
+/*
+ * adev->lock held: move a running usecase between speaker and
+ * speaker-and-handset-stereo with select_devices(), holding an extra
+ * reference on the speaker device and on its usecase route meanwhile, so
+ * that PRI_MI2S_RX and the amplifier never stop: only the earpiece leg
+ * comes or goes.
+ */
+static void openui_stereo_move_live(struct audio_device *adev, struct audio_usecase *uc)
+{
+    char path[MIXER_PATH_MAX_LENGTH];
+
+    strlcpy(path, use_case_table[uc->id], sizeof(path));
+    platform_add_backend_name(path, SND_DEVICE_OUT_SPEAKER, uc);
+    enable_snd_device(adev, SND_DEVICE_OUT_SPEAKER);
+    audio_route_apply_and_update_path(adev->audio_route, path);
+    select_devices(adev, uc->id);
+    audio_route_reset_and_update_path(adev->audio_route, path);
+    disable_snd_device(adev, SND_DEVICE_OUT_SPEAKER);
+}
+
 bool openui_stereo_wanted(struct audio_device *adev, struct stream_out *out)
 {
     const struct audio_usecase *uc;
@@ -7324,7 +7394,8 @@ bool openui_stereo_wanted(struct audio_device *adev, struct stream_out *out)
     uc = openui_stereo_usecase(adev, out);
     if (uc == NULL ||
         (uc->out_snd_device != SND_DEVICE_NONE &&
-         uc->out_snd_device != SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO))
+         uc->out_snd_device != SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO &&
+         !(out->openui_st_live && uc->out_snd_device == SND_DEVICE_OUT_SPEAKER)))
         return false;
     return openui_stereo_check(adev, out) == OPENUI_STEREO_OK;
 }
@@ -7363,6 +7434,7 @@ static void openui_stereo_stream_init(struct stream_out *out)
     out->openui_st_pending = false;
     out->openui_st_unsure = false;
     out->openui_st_invert = false;
+    out->openui_st_live = false;
     out->openui_st_reason = OPENUI_STEREO_STANDBY;
     out->openui_st_rotation = -1;
     out->openui_st_trim_db = OPENUI_STEREO_TRIM_DEFAULT_DB;
@@ -7437,6 +7509,7 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
 {
     const struct audio_usecase *uc;
     const bool was_unsure = out->openui_st_unsure;
+    const bool was_on = out->openui_st_on;
     bool want, mono, swap;
     int64_t now;
 
@@ -7458,7 +7531,14 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
     want = out->openui_st_reason == OPENUI_STEREO_OK;
     mono = openui_stereo_mono_for(adev->openui_rotation);
     swap = mono ? false : openui_stereo_swap_for(adev->openui_rotation, out->openui_st_invert);
-    if (want && out->openui_st_on &&
+    if (want && out->openui_st_on && !was_on) {
+        /* moved onto the combination live by another thread: fresh DSP state */
+        out->openui_st_rotation = adev->openui_rotation;
+        openui_stereo_dsp_init(&out->openui_st_dsp, mono, swap,
+                               out->openui_st_trim_db, out->openui_st_delay_ms);
+        ALOGI("OpenUI stereo: live: off -> on (moved) rotation(%d): usecase(%d: %s)",
+              out->openui_st_rotation, out->usecase, use_case_table[out->usecase]);
+    } else if (want && out->openui_st_on &&
         (mono != out->openui_st_dsp.mono || swap != out->openui_st_dsp.swap ||
          out->openui_st_rotation != adev->openui_rotation)) {
         /* orientation change: the devices stay, only mono/swap updates in place */
@@ -7491,6 +7571,35 @@ static void openui_stereo_follow(struct audio_device *adev, struct stream_out *o
     out->openui_st_restart_ns = now;
     out->openui_st_last_want = want ? 1 : 0;
     out->openui_st_restarts++;
+    /*
+     * Speaker <-> stereo with the figure already covering the new device:
+     * move the running stream live (the speaker back end keeps playing).
+     */
+    if (uc != NULL && openui_acdb_requested() &&
+        android_atomic_acquire_load(&out->openui_guard_restart) == SPK_GUARD_RESTART_NONE &&
+        spk_guard_live_ok(out, uc->out_snd_device,
+                          want ? SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO
+                               : SND_DEVICE_OUT_SPEAKER)) {
+        out->openui_st_live = want;
+        openui_stereo_move_live(adev, (struct audio_usecase *)uc);
+        out->openui_st_live = false;
+        uc = openui_stereo_usecase(adev, out);
+        if (uc != NULL &&
+            android_atomic_acquire_load(&out->openui_guard_restart) == SPK_GUARD_RESTART_NONE &&
+            (uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO) == want) {
+            out->openui_st_on = want;
+            out->openui_st_pending = false;
+            out->openui_st_rotation = adev->openui_rotation;
+            openui_stereo_dsp_init(&out->openui_st_dsp, mono, swap,
+                                   out->openui_st_trim_db, out->openui_st_delay_ms);
+            ALOGI("OpenUI stereo: live: %s -> %s (%s) rotation(%d): usecase(%d: %s)",
+                  want ? "off" : "on", want ? "on" : "off",
+                  openui_stereo_reason_str(out->openui_st_reason), adev->openui_rotation,
+                  out->usecase, use_case_table[out->usecase]);
+            pthread_mutex_unlock(&adev->lock);
+            return;
+        }
+    }
     ALOGI("OpenUI stereo: restart: %s -> %s (%s) rotation(%d): usecase(%d: %s)",
           out->openui_st_on ? "on" : "off", want ? "on" : "off",
           openui_stereo_reason_str(out->openui_st_reason), adev->openui_rotation,
@@ -7742,6 +7851,456 @@ static void openui_tfa_vi_stop(struct audio_device *adev, snd_device_t snd_devic
     openui_tfa_vi_lost(adev, false);
 }
 
+/*
+ * OpenUI: Elliptic ultrasound proximity control (RX1/TX4 hostless, ADSP
+ * static Elliptic engine). Driven over an abstract Unix stream socket by
+ * hal_sensors_default so audio routing and stereo coexistence stay under
+ * adev->lock inside hal_audio_default.
+ */
+#define OPENUI_US_SOCK_NAME "openui_ultrasound"
+/* Byte on openui_us_stop_pipe that hangs up the client; any other byte stops the thread. */
+#define OPENUI_US_PIPE_DROP 2
+#define OPENUI_US_CAL_V2_PATH "/mnt/vendor/persist/audio/us_cal_v2"
+#define OPENUI_US_PCM_RX_DEV 41
+#define OPENUI_US_PCM_TX_DEV 42
+#define OPENUI_US_MODE_PROXIMITY 672
+
+static int openui_us_set_enum(struct mixer *m, const char *name, const char *val)
+{
+    struct mixer_ctl *c = mixer_get_ctl_by_name(m, name);
+    if (!c) {
+        ALOGW("%s: missing mixer ctl '%s'", __func__, name);
+        return -ENOENT;
+    }
+    int rc = mixer_ctl_set_enum_by_string(c, val);
+    if (rc < 0)
+        ALOGW("%s: set '%s'='%s' failed (%d)", __func__, name, val, rc);
+    return rc;
+}
+
+static int openui_us_set_int(struct mixer *m, const char *name, int val)
+{
+    struct mixer_ctl *c = mixer_get_ctl_by_name(m, name);
+    if (!c) {
+        ALOGW("%s: missing mixer ctl '%s'", __func__, name);
+        return -ENOENT;
+    }
+    int rc = mixer_ctl_set_value(c, 0, val);
+    if (rc < 0)
+        ALOGW("%s: set '%s'=%d failed (%d)", __func__, name, val, rc);
+    return rc;
+}
+
+static void openui_us_load_cal_locked(struct audio_device *adev)
+{
+    if (adev->openui_us_cal_loaded || !adev->mixer)
+        return;
+    FILE *f = fopen(OPENUI_US_CAL_V2_PATH, "r");
+    if (!f) {
+        ALOGW("%s: cannot open %s (%d)", __func__, OPENUI_US_CAL_V2_PATH, errno);
+        return;
+    }
+    uint8_t buf[512];
+    size_t n = 0;
+    unsigned int v = 0;
+    while (n < sizeof(buf) && fscanf(f, "%x", &v) == 1)
+        buf[n++] = (uint8_t)v;
+    fclose(f);
+    if (n == 0)
+        return;
+    struct mixer_ctl *c = mixer_get_ctl_by_name(adev->mixer, "Ultrasound Calibration Ext Data");
+    if (c) {
+        int rc = mixer_ctl_set_array(c, buf, n);
+        if (rc == 0) {
+            adev->openui_us_cal_loaded = true;
+            ALOGI("%s: loaded ultrasound calibration (%zu bytes)", __func__, n);
+        } else {
+            ALOGW("%s: set Ultrasound Calibration Ext Data failed (%d)", __func__, rc);
+        }
+    }
+}
+
+static bool openui_us_is_earpiece_device(snd_device_t d)
+{
+    switch (d) {
+    case SND_DEVICE_OUT_HANDSET:
+    case SND_DEVICE_OUT_VOICE_HANDSET:
+    case SND_DEVICE_OUT_VOICE_HAC_HANDSET:
+    case SND_DEVICE_OUT_VOICE_TTY_HCO_HANDSET:
+    case SND_DEVICE_OUT_ANC_HANDSET:
+    case SND_DEVICE_OUT_HANDSET_STEREO:
+    case SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool openui_us_earpiece_in_use_locked(struct audio_device *adev)
+{
+    static const snd_device_t ear_devs[] = {
+        SND_DEVICE_OUT_HANDSET,
+        SND_DEVICE_OUT_VOICE_HANDSET,
+        SND_DEVICE_OUT_VOICE_HAC_HANDSET,
+        SND_DEVICE_OUT_VOICE_TTY_HCO_HANDSET,
+        SND_DEVICE_OUT_ANC_HANDSET,
+        SND_DEVICE_OUT_HANDSET_STEREO,
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(ear_devs); i++) {
+        if (ear_devs[i] < SND_DEVICE_MAX && adev->snd_dev_ref_cnt[ear_devs[i]] > 0)
+            return true;
+    }
+    return false;
+}
+
+static void openui_us_apply_rx_mixer_locked(struct audio_device *adev)
+{
+    struct mixer *m = adev->mixer;
+    openui_us_set_enum(m, "RX_CDC_DMA_RX_1 SampleRate", "KHZ_96");
+    openui_us_set_enum(m, "RX_CDC_DMA_RX_1 Channels", "One");
+    openui_us_set_enum(m, "RX_EAR Mode", "ON");
+    openui_us_set_enum(m, "EAR PA GAIN", "G_6_DB");
+    openui_us_set_enum(m, "RDAC3_MUX", "RX1");
+    openui_us_set_int(m, "RX_COMP1 Switch", 0);
+    openui_us_set_int(m, "HPHL_COMP Switch", 0);
+    openui_us_set_enum(m, "RX_MACRO RX2 MUX", "AIF2_PB");
+    openui_us_set_enum(m, "RX INT0_2 MUX", "RX2");
+    openui_us_set_int(m, "RX_RX0 Mix Digital Volume", 84);
+    openui_us_set_enum(m, "RX INT0 DEM MUX", "CLSH_DSM_OUT");
+    openui_us_set_int(m, "EAR_RDAC Switch", 1);
+}
+
+static void openui_us_apply_tx_mixer_locked(struct audio_device *adev)
+{
+    struct mixer *m = adev->mixer;
+    openui_us_set_enum(m, "TX_CDC_DMA_TX_4 Channels", "One");
+    openui_us_set_enum(m, "TX_CDC_DMA_TX_4 SampleRate", "KHZ_96");
+    openui_us_set_int(m, "TX_AIF2_CAP Mixer DEC4", 1);
+    openui_us_set_enum(m, "TX DEC4 MUX", "SWR_MIC");
+    openui_us_set_enum(m, "TX SMIC MUX4", "ADC3");
+    openui_us_set_int(m, "ADC3_MIXER Switch", 1);
+    openui_us_set_int(m, "ADC3 Volume", 8);
+}
+
+static void openui_us_restore_shared_locked(struct audio_device *adev, snd_device_t snd_device)
+{
+    if (!adev->openui_us_active || !adev->openui_us_rx_pcm || !adev->mixer)
+        return;
+    if (openui_us_is_earpiece_device(snd_device))
+        openui_us_apply_rx_mixer_locked(adev);
+    if (snd_device >= SND_DEVICE_IN_BEGIN && snd_device < SND_DEVICE_IN_END)
+        openui_us_apply_tx_mixer_locked(adev);
+}
+
+static int openui_us_start_locked(struct audio_device *adev)
+{
+    static struct pcm_config cfg = {
+        .channels = 1,
+        .rate = 96000,
+        .period_size = 960,
+        .period_count = 4,
+        .format = PCM_FORMAT_S16_LE,
+    };
+    struct listnode *node;
+
+    if (adev->openui_us_active)
+        return 0;
+    if (!adev->mixer || adev->card_status == CARD_STATUS_OFFLINE)
+        return -ENODEV;
+    if (!mixer_get_ctl_by_name(adev->mixer, "Ultrasound Rx Port")) {
+        ALOGW("%s: Elliptic kernel mixer controls unavailable", __func__);
+        return -ENODEV;
+    }
+
+    adev->openui_us_active = true;
+
+    /*
+     * Evict any active speaker-and-handset-stereo stream before starting
+     * ultrasound so its later standby teardown cannot reset EAR_RDAC,
+     * RX_EAR Mode or RX INT0_2 MUX in the middle of Elliptic startup.
+     */
+    list_for_each(node, &adev->usecase_list) {
+        struct audio_usecase *uc = node_to_item(node, struct audio_usecase, list);
+        if (uc->type == PCM_PLAYBACK &&
+            uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO) {
+            ALOGI("%s: moving stereo usecase(%d) off earpiece before ultrasound",
+                  __func__, uc->id);
+            openui_stereo_move_live(adev, uc);
+        }
+    }
+
+    openui_us_apply_rx_mixer_locked(adev);
+    openui_us_apply_tx_mixer_locked(adev);
+
+    openui_us_load_cal_locked(adev);
+    openui_us_set_int(adev->mixer, "Ultrasound ReportNone", 0);
+    openui_us_set_int(adev->mixer, "Ultrasound Suspend", 0);
+    openui_us_set_int(adev->mixer, "Ultrasound Debug Mode", 0);
+    openui_us_set_int(adev->mixer, "Ultrasound Log Level", 0);
+    openui_us_set_int(adev->mixer, "Ultrasound Mode", OPENUI_US_MODE_PROXIMITY);
+    openui_us_set_int(adev->mixer, "Ultrasound Custom Setting 1", 1);
+    openui_us_set_enum(adev->mixer, "Ultrasound Enable", "On");
+
+    adev->openui_us_rx_pcm = pcm_open(adev->snd_card, OPENUI_US_PCM_RX_DEV, PCM_OUT, &cfg);
+    if (!adev->openui_us_rx_pcm || !pcm_is_ready(adev->openui_us_rx_pcm)) {
+        ALOGE("%s: pcm_open(%d) failed: %s", __func__, OPENUI_US_PCM_RX_DEV,
+              adev->openui_us_rx_pcm ? pcm_get_error(adev->openui_us_rx_pcm) : "oom");
+        goto err;
+    }
+    adev->openui_us_tx_pcm = pcm_open(adev->snd_card, OPENUI_US_PCM_TX_DEV, PCM_IN, &cfg);
+    if (!adev->openui_us_tx_pcm || !pcm_is_ready(adev->openui_us_tx_pcm)) {
+        ALOGE("%s: pcm_open(%d) failed: %s", __func__, OPENUI_US_PCM_TX_DEV,
+              adev->openui_us_tx_pcm ? pcm_get_error(adev->openui_us_tx_pcm) : "oom");
+        goto err;
+    }
+    if (pcm_start(adev->openui_us_rx_pcm) < 0) {
+        ALOGE("%s: pcm_start(RX) failed: %s", __func__, pcm_get_error(adev->openui_us_rx_pcm));
+        goto err;
+    }
+    if (pcm_start(adev->openui_us_tx_pcm) < 0) {
+        ALOGE("%s: pcm_start(TX) failed: %s", __func__, pcm_get_error(adev->openui_us_tx_pcm));
+        goto err;
+    }
+    if (openui_us_set_enum(adev->mixer, "Ultrasound Rx Port", "On") < 0)
+        goto err;
+
+    ALOGI("%s: OpenUI ultrasound proximity started (mode=%d)", __func__, OPENUI_US_MODE_PROXIMITY);
+    return 0;
+
+err:
+    openui_us_stop_locked(adev);
+    return -EIO;
+}
+
+static void openui_us_stop_locked(struct audio_device *adev)
+{
+    if (!adev->openui_us_active)
+        return;
+
+    if (adev->mixer) {
+        openui_us_set_enum(adev->mixer, "Ultrasound RampDown", "On");
+        usleep(30000);
+        openui_us_set_enum(adev->mixer, "Ultrasound RampDown", "Off");
+        openui_us_set_enum(adev->mixer, "Ultrasound Rx Port", "Off");
+        openui_us_set_enum(adev->mixer, "Ultrasound Enable", "Off");
+    }
+
+    if (adev->openui_us_tx_pcm) {
+        pcm_close(adev->openui_us_tx_pcm);
+        adev->openui_us_tx_pcm = NULL;
+    }
+    if (adev->openui_us_rx_pcm) {
+        pcm_close(adev->openui_us_rx_pcm);
+        adev->openui_us_rx_pcm = NULL;
+    }
+
+    if (adev->mixer) {
+        openui_us_set_int(adev->mixer, "TX_AIF2_CAP Mixer DEC4", 0);
+        openui_us_set_enum(adev->mixer, "TX DEC4 MUX", "MSM_DMIC");
+        openui_us_set_enum(adev->mixer, "TX SMIC MUX4", "ZERO");
+        if (adev_get_active_input(adev) == NULL)
+            openui_us_set_int(adev->mixer, "ADC3_MIXER Switch", 0);
+
+        openui_us_set_int(adev->mixer, "RX_RX0 Mix Digital Volume", 0);
+        openui_us_set_enum(adev->mixer, "RX INT0_2 MUX", "ZERO");
+        openui_us_set_enum(adev->mixer, "RX_MACRO RX2 MUX", "ZERO");
+        if (!openui_us_earpiece_in_use_locked(adev)) {
+            openui_us_set_enum(adev->mixer, "RX_EAR Mode", "OFF");
+            openui_us_set_int(adev->mixer, "EAR_RDAC Switch", 0);
+            openui_us_set_enum(adev->mixer, "EAR PA GAIN", "G_M18_DB");
+        }
+    }
+
+    adev->openui_us_active = false;
+    ALOGI("%s: OpenUI ultrasound proximity stopped", __func__);
+
+    /*
+     * Give the earpiece back to running speaker streams from here, not from
+     * their writer: select_devices() takes ~80 ms, about the whole DSP
+     * buffer, and would underrun if done inside out_write().
+     */
+    struct listnode *node;
+    list_for_each(node, &adev->usecase_list) {
+        struct audio_usecase *uc = node_to_item(node, struct audio_usecase, list);
+        struct stream_out *out = uc->stream.out;
+
+        if (uc->type != PCM_PLAYBACK || out == NULL || !out->started ||
+            uc->out_snd_device != SND_DEVICE_OUT_SPEAKER ||
+            android_atomic_acquire_load(&out->openui_guard_restart) != SPK_GUARD_RESTART_NONE ||
+            !spk_guard_live_ok(out, SND_DEVICE_OUT_SPEAKER,
+                               SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO) ||
+            openui_stereo_check(adev, out) != OPENUI_STEREO_OK)
+            continue;
+        out->openui_st_live = true;
+        openui_stereo_move_live(adev, uc);
+        out->openui_st_live = false;
+        ALOGI("%s: stereo usecase(%d) back on earpiece: %s", __func__, uc->id,
+              platform_get_snd_device_name(uc->out_snd_device));
+    }
+}
+
+static void *openui_us_thread_fn(void *arg)
+{
+    struct audio_device *adev = (struct audio_device *)arg;
+    int client_fd = -1;
+
+    prctl(PR_SET_NAME, "openui_us_ctl", 0, 0, 0);
+
+    for (;;) {
+        struct pollfd pfds[3];
+        nfds_t nfds = 2;
+        pfds[0].fd = adev->openui_us_stop_pipe[0];
+        pfds[0].events = POLLIN;
+        pfds[1].fd = adev->openui_us_srv_fd;
+        pfds[1].events = POLLIN;
+        if (client_fd >= 0) {
+            pfds[2].fd = client_fd;
+            pfds[2].events = POLLIN;
+            nfds = 3;
+        }
+
+        int rc = poll(pfds, nfds, -1);
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pfds[0].revents & (POLLHUP | POLLERR))
+            break;
+        if (pfds[0].revents & POLLIN) {
+            char b = 0;
+            if (read(adev->openui_us_stop_pipe[0], &b, 1) <= 0 || b != OPENUI_US_PIPE_DROP)
+                break;
+            /* The card went offline: hang up so the sensors HAL reconnects and starts again. */
+            if (client_fd >= 0) {
+                ALOGI("%s: sound card offline: dropping the ultrasound client", __func__);
+                close(client_fd);
+                client_fd = -1;
+            }
+            continue;
+        }
+
+        if (pfds[1].revents & POLLIN) {
+            int cfd = accept4(adev->openui_us_srv_fd, NULL, NULL, SOCK_CLOEXEC);
+            if (cfd >= 0) {
+                struct ucred cred;
+                socklen_t clen = sizeof(cred);
+                if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 &&
+                    (cred.uid == 1000 || cred.uid == 0)) {
+                    if (client_fd >= 0)
+                        close(client_fd);
+                    client_fd = cfd;
+                } else {
+                    ALOGW("%s: rejected peer uid=%u", __func__,
+                          clen == sizeof(cred) ? cred.uid : (unsigned)-1);
+                    close(cfd);
+                }
+            }
+        }
+
+        if (client_fd >= 0 && nfds == 3 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char cmd = 0;
+            ssize_t n = read(client_fd, &cmd, 1);
+            if (n <= 0) {
+                close(client_fd);
+                client_fd = -1;
+                pthread_mutex_lock(&adev->lock);
+                openui_us_stop_locked(adev);
+                pthread_mutex_unlock(&adev->lock);
+            } else {
+                char ack = 'K';
+                pthread_mutex_lock(&adev->lock);
+                if (cmd == '1') {
+                    if (openui_us_start_locked(adev) < 0)
+                        ack = 'E';
+                } else if (cmd == '0') {
+                    openui_us_stop_locked(adev);
+                } else if (cmd == 'E' && adev->openui_us_active && adev->mixer) {
+                    openui_us_set_int(adev->mixer, "Ultrasound Event", 1);
+                } else {
+                    ack = 'E';
+                }
+                pthread_mutex_unlock(&adev->lock);
+                (void)send(client_fd, &ack, 1, MSG_NOSIGNAL);
+            }
+        }
+    }
+
+    if (client_fd >= 0)
+        close(client_fd);
+    pthread_mutex_lock(&adev->lock);
+    openui_us_stop_locked(adev);
+    pthread_mutex_unlock(&adev->lock);
+    return NULL;
+}
+
+static void openui_us_init(struct audio_device *adev)
+{
+    adev->openui_us_srv_fd = -1;
+    adev->openui_us_stop_pipe[0] = -1;
+    adev->openui_us_stop_pipe[1] = -1;
+
+    if (pipe2(adev->openui_us_stop_pipe, O_CLOEXEC) < 0)
+        return;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        goto err;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    const size_t name_len = sizeof(OPENUI_US_SOCK_NAME) - 1;
+    addr.sun_path[0] = '\0';
+    memcpy(&addr.sun_path[1], OPENUI_US_SOCK_NAME, name_len);
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
+
+    if (bind(fd, (struct sockaddr *)&addr, alen) < 0 || listen(fd, 4) < 0) {
+        ALOGE("%s: bind/listen abstract '@%s' failed (%d)", __func__, OPENUI_US_SOCK_NAME, errno);
+        close(fd);
+        goto err;
+    }
+
+    adev->openui_us_srv_fd = fd;
+    if (pthread_create(&adev->openui_us_thread, NULL, openui_us_thread_fn, adev) != 0) {
+        close(adev->openui_us_srv_fd);
+        adev->openui_us_srv_fd = -1;
+        goto err;
+    }
+    adev->openui_us_thread_running = true;
+    ALOGI("%s: listening on @%s", __func__, OPENUI_US_SOCK_NAME);
+    return;
+
+err:
+    if (adev->openui_us_stop_pipe[0] >= 0) close(adev->openui_us_stop_pipe[0]);
+    if (adev->openui_us_stop_pipe[1] >= 0) close(adev->openui_us_stop_pipe[1]);
+    adev->openui_us_stop_pipe[0] = -1;
+    adev->openui_us_stop_pipe[1] = -1;
+}
+
+static void openui_us_deinit(struct audio_device *adev)
+{
+    if (adev->openui_us_thread_running) {
+        char b = 1;
+        if (adev->openui_us_stop_pipe[1] >= 0)
+            (void)write(adev->openui_us_stop_pipe[1], &b, 1);
+        pthread_join(adev->openui_us_thread, NULL);
+        adev->openui_us_thread_running = false;
+    }
+    if (adev->openui_us_srv_fd >= 0) {
+        close(adev->openui_us_srv_fd);
+        adev->openui_us_srv_fd = -1;
+    }
+    if (adev->openui_us_stop_pipe[0] >= 0) {
+        close(adev->openui_us_stop_pipe[0]);
+        adev->openui_us_stop_pipe[0] = -1;
+    }
+    if (adev->openui_us_stop_pipe[1] >= 0) {
+        close(adev->openui_us_stop_pipe[1]);
+        adev->openui_us_stop_pipe[1] = -1;
+    }
+}
+
 static void openui_stereo_dump_device(int fd, const struct audio_device *adev)
 {
     dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld) failed(%d) config(%d) vi_refcnt(%d)\n",
@@ -7914,7 +8473,10 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
         if (ret != 0) {
             openui_start_failed(out, ret);
             /* OpenUI stereo: it may have been the combination that failed */
-            if (openui_stereo_check(adev, out) == OPENUI_STEREO_OK)
+            if (out->card_status != CARD_STATUS_OFFLINE &&
+                adev->card_status != CARD_STATUS_OFFLINE &&
+                ret != -ENETRESET &&
+                openui_stereo_check(adev, out) == OPENUI_STEREO_OK)
                 openui_stereo_failed(adev, out, "stream start", ret);
             out->standby = true;
             pthread_mutex_unlock(&adev->lock);
@@ -8210,7 +8772,14 @@ exit:
     /* OpenUI stereo: a running stream on the combination could not write */
     if (ret != 0 && !out->standby && out->openui_st_on) {
         pthread_mutex_lock(&adev->lock);
-        openui_stereo_failed(adev, out, "write", (int)ret);
+        if (out->card_status != CARD_STATUS_OFFLINE &&
+            adev->card_status != CARD_STATUS_OFFLINE &&
+            android_atomic_acquire_load(&out->openui_guard_restart) == SPK_GUARD_RESTART_NONE) {
+            const struct audio_usecase *st_uc = openui_stereo_usecase(adev, out);
+            if (st_uc != NULL &&
+                st_uc->out_snd_device == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO)
+                openui_stereo_failed(adev, out, "write", (int)ret);
+        }
         pthread_mutex_unlock(&adev->lock);
     }
     pthread_mutex_unlock(&out->lock);
@@ -12346,9 +12915,12 @@ int adev_set_audio_port_config(struct audio_hw_device *dev,
 static int adev_dump(const audio_hw_device_t *device,
                      int fd)
 {
+    const struct audio_device *adev_d = (const struct audio_device *)device;
     spk_guard_dump(fd, "", NULL);
     spk_guard_dump_devices(fd);
-    openui_stereo_dump_device(fd, (const struct audio_device *)device);
+    openui_stereo_dump_device(fd, adev_d);
+    dprintf(fd, "OpenUI ultrasound: active(%d) cal_loaded(%d)\n",
+            adev_d->openui_us_active ? 1 : 0, adev_d->openui_us_cal_loaded ? 1 : 0);
     return 0;
 }
 
@@ -12363,6 +12935,7 @@ static int adev_close(hw_device_t *device)
     pthread_mutex_lock(&adev_init_lock);
 
     if ((--audio_device_ref_count) == 0) {
+        openui_us_deinit(adev);
          if (audio_extn_spkr_prot_is_enabled())
              audio_extn_spkr_prot_deinit();
         audio_extn_battery_properties_listener_deinit();
@@ -12454,8 +13027,15 @@ static void adev_snd_mon_cb(void *cookie, struct str_parms *parms)
             platform_snd_card_update(adev->platform, status);
             audio_extn_fm_set_parameters(adev, parms);
             audio_extn_auto_hal_set_parameters(adev, parms);
-            if (status == CARD_STATUS_OFFLINE)
+            if (status == CARD_STATUS_OFFLINE) {
                 audio_extn_sco_reset_configuration();
+                openui_us_stop_locked(adev);
+                adev->openui_us_cal_loaded = false;
+                if (adev->openui_us_stop_pipe[1] >= 0) {
+                    char b = OPENUI_US_PIPE_DROP;
+                    (void)write(adev->openui_us_stop_pipe[1], &b, 1);
+                }
+            }
         } else if (is_ext_device_status) {
             platform_set_parameters(adev->platform, parms);
         }
@@ -12880,6 +13460,7 @@ static int adev_open(const hw_module_t *module, const char *name,
     audio_extn_sound_trigger_update_battery_status(adev->is_charging);
     audio_extn_audiozoom_init();
     pthread_mutex_unlock(&adev->lock);
+    openui_us_init(adev);
     /* Allocate memory for Device config params */
     adev->device_cfg_params = (struct audio_device_config_param*)
                                   calloc(platform_get_max_codec_backend(),
