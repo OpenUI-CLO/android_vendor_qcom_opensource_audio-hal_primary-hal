@@ -7776,6 +7776,11 @@ static void openui_tfa_vi_lost(struct audio_device *adev)
         if (usecase->type != PCM_PLAYBACK)
             continue;
         out = usecase->stream.out;
+        /* Its device is being disabled: the stream is stopping, not losing VI. */
+        if ((unsigned)usecase->out_snd_device >= SND_DEVICE_MAX ||
+            usecase->out_snd_device == SND_DEVICE_NONE ||
+            adev->snd_dev_ref_cnt[usecase->out_snd_device] <= 0)
+            continue;
         if (out == NULL || !out->started ||
             out->openui_guard_cap_state != SPK_GUARD_CAP_OK ||
             out->openui_guard_cap_val <= SPK_GUARD_CAP_MAX)
