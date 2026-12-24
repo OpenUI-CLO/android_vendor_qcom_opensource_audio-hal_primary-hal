@@ -7836,6 +7836,8 @@ static void openui_tfa_vi_stop(struct audio_device *adev, snd_device_t snd_devic
  * adev->lock inside hal_audio_default.
  */
 #define OPENUI_US_SOCK_NAME "openui_ultrasound"
+/* Byte on openui_us_stop_pipe that hangs up the client; any other byte stops the thread. */
+#define OPENUI_US_PIPE_DROP 2
 #define OPENUI_US_CAL_V2_PATH "/mnt/vendor/persist/audio/us_cal_v2"
 #define OPENUI_US_PCM_RX_DEV 41
 #define OPENUI_US_PCM_TX_DEV 42
@@ -8141,8 +8143,20 @@ static void *openui_us_thread_fn(void *arg)
                 continue;
             break;
         }
-        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))
+        if (pfds[0].revents & (POLLHUP | POLLERR))
             break;
+        if (pfds[0].revents & POLLIN) {
+            char b = 0;
+            if (read(adev->openui_us_stop_pipe[0], &b, 1) <= 0 || b != OPENUI_US_PIPE_DROP)
+                break;
+            /* The card went offline: hang up so the sensors HAL reconnects and starts again. */
+            if (client_fd >= 0) {
+                ALOGI("%s: sound card offline: dropping the ultrasound client", __func__);
+                close(client_fd);
+                client_fd = -1;
+            }
+            continue;
+        }
 
         if (pfds[1].revents & POLLIN) {
             int cfd = accept4(adev->openui_us_srv_fd, NULL, NULL, SOCK_CLOEXEC);
@@ -12995,6 +13009,10 @@ static void adev_snd_mon_cb(void *cookie, struct str_parms *parms)
                 audio_extn_sco_reset_configuration();
                 openui_us_stop_locked(adev);
                 adev->openui_us_cal_loaded = false;
+                if (adev->openui_us_stop_pipe[1] >= 0) {
+                    char b = OPENUI_US_PIPE_DROP;
+                    (void)write(adev->openui_us_stop_pipe[1], &b, 1);
+                }
             }
         } else if (is_ext_device_status) {
             platform_set_parameters(adev->platform, parms);
