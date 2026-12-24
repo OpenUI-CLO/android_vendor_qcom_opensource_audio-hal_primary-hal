@@ -3786,6 +3786,12 @@ void *platform_init(struct audio_device *adev)
 #endif
 acdb_init_fail:
     /*
+     * OpenUI: the full gain cap needs the calibration loaded, not only its
+     * cut accepted by the kernel.
+     */
+    if (openui_acdb_requested())
+        openui_acdb_cut_result(openui_cut_ok && my_data->is_acdb_initialized);
+    /*
      * OpenUI: the ACDB file is for boots with the calibration: no capture
      * gain of ours and the earpiece gain of stock (G_6_DB). Asked for and
      * not initialised (cut refused, loader not opened or acdb_init failed),

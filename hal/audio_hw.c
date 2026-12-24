@@ -1182,6 +1182,9 @@ static void spk_guard_device_change(const struct audio_usecase *usecase,
 static snd_device_t openui_stereo_derive(struct audio_device *adev,
                                          const struct audio_usecase *uc,
                                          snd_device_t derived);
+static bool openui_tfa_vi_is_speaker(snd_device_t snd_device);
+static void openui_tfa_vi_start(struct audio_device *adev, snd_device_t snd_device);
+static void openui_tfa_vi_stop(struct audio_device *adev, snd_device_t snd_device);
 
 int enable_audio_route(struct audio_device *adev,
                        struct audio_usecase *usecase)
@@ -1507,6 +1510,8 @@ int enable_snd_device(struct audio_device *adev,
             ALOGD("%s: init ec ref loopback", __func__);
             audio_extn_ffv_init_ec_ref_loopback(adev, snd_device);
         }
+        if (openui_tfa_vi_is_speaker(snd_device))
+            openui_tfa_vi_start(adev, snd_device);
     }
     return 0;
 err:
@@ -1561,6 +1566,8 @@ int disable_snd_device(struct audio_device *adev,
             }
             platform_set_speaker_gain_in_combo(adev, snd_device, false);
         } else {
+            if (openui_tfa_vi_is_speaker(snd_device))
+                openui_tfa_vi_stop(adev, snd_device);
             audio_route_reset_and_update_path(adev->audio_route, device_name);
         }
 
@@ -6009,12 +6016,13 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  */
 #define SPK_GUARD_CAP_MAX 31
 /*
- * The same limit while the ACDB is asked for. It was 11, the only cap the
- * calibration had run over, when one figure covered every device. With a
- * figure per kind of device, each 60 dB until it is lowered step by step
- * at the cap in use, the limit is the one of the boots without the ACDB.
+ * With ACDB full calibration and live PRI_MI2S_TX VI feedback active,
+ * TFADSP protects the speaker (excursion + thermal limiting), allowing
+ * ampgain_cap up to 255 (stock container gain + boost). Without ACDB,
+ * without full cut, or if VI feedback fails to start (openui_vi_refcnt == 0),
+ * any cap above SPK_GUARD_CAP_MAX (31) falls back to fail-safe attenuation.
  */
-#define SPK_GUARD_CAP_MAX_ACDB 31
+#define SPK_GUARD_CAP_MAX_ACDB 255
 #define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
 
 /* What spk_guard_read_cap() found */
@@ -6041,6 +6049,12 @@ enum {
     SPK_GUARD_REASON_PROP,    /* the property of that kind is not a figure */
     SPK_GUARD_REASON_DEVICE,  /* a device with no figure of its own */
     SPK_GUARD_REASON_ACDB_ID, /* not the acdb id the figure was checked with */
+};
+
+/* openui_guard_restart states */
+enum {
+    SPK_GUARD_RESTART_NONE = 0,
+    SPK_GUARD_RESTART_HOLD = 1,   /* restart needed, keep route unrouted */
 };
 
 /*
@@ -6144,6 +6158,17 @@ static int32_t spk_guard_gain(int32_t db)
  * digits, with or without its newline, counts; anything else is BAD.
  * *val is the number read, or -1; *err the errno of a failed open or read.
  */
+static bool openui_tfa_vi_enabled(void);
+
+static int spk_guard_cap_limit(void)
+{
+    if (openui_acdb_requested() && openui_cut_state > 0 &&
+        strcmp(openui_acdb_cut_requested(), "full") == 0 &&
+        openui_tfa_vi_enabled())
+        return SPK_GUARD_CAP_MAX_ACDB;
+    return SPK_GUARD_CAP_MAX;
+}
+
 static int spk_guard_read_cap(int *val, int *err)
 {
     char buf[16];
@@ -6175,8 +6200,28 @@ static int spk_guard_read_cap(int *val, int *err)
         v = v * 10 + (buf[i] - '0');
     }
     *val = v;
-    return v <= (openui_acdb_requested() ? SPK_GUARD_CAP_MAX_ACDB : SPK_GUARD_CAP_MAX)
+    return v <= spk_guard_cap_limit()
             ? SPK_GUARD_CAP_OK : SPK_GUARD_CAP_OVER;
+}
+
+/*
+ * OpenUI: calls and compress VoIP play inside the ADSP, where the guard
+ * cannot attenuate them. Without the ACDB there is no TFADSP and no VI
+ * feedback, so they are only allowed while the kernel cap is read at
+ * SPK_GUARD_CAP_MAX or less.
+ */
+bool openui_speaker_cap_unsafe(void)
+{
+    int val, err, state;
+
+    if (openui_acdb_requested())
+        return false;
+    state = spk_guard_read_cap(&val, &err);
+    if (state == SPK_GUARD_CAP_OK)
+        return false;
+    ALOGE("OpenUI: speaker unprotected: acdb(off) ampgain_cap(%d) state(%d) errno(%d)",
+          val, state, err);
+    return true;
 }
 
 /*
@@ -6403,7 +6448,7 @@ static const char *spk_guard_devices_str(char *buf, size_t len)
     snprintf(buf, len, "speaker(%d) earpiece(%d) wired(%d) combo(%d) stereo_ear(%d) other(%d) first(%d) speaker_min(%d) cap_limit(%d)",
              spk_guard_spk_db, spk_guard_ear_db, spk_guard_hph_db,
              spk_guard_combo_db(), spk_guard_stereo_ear_db(), SPK_GUARD_ACDB_DEFAULT_DB,
-             spk_guard_req_db, SPK_GUARD_ACDB_SPK_MIN_DB, SPK_GUARD_CAP_MAX_ACDB);
+             spk_guard_req_db, SPK_GUARD_ACDB_SPK_MIN_DB, spk_guard_cap_limit());
     return buf;
 }
 
@@ -6717,7 +6762,22 @@ static void spk_guard_confirm(struct audio_device *adev, struct stream_out *out,
     uc = get_usecase_from_list(adev, out->usecase);
     if (uc != NULL && uc->type == PCM_PLAYBACK && uc->stream.out == out)
         snd_device = uc->out_snd_device;
-    db = spk_guard_class_db(out->openui_guard_cap_state, snd_device,
+    int cap_state = out->openui_guard_cap_state;
+    const int cls_peek = spk_guard_class_of(snd_device);
+
+    if (cap_state == SPK_GUARD_CAP_OK &&
+        out->openui_guard_cap_val > SPK_GUARD_CAP_MAX &&
+        adev->openui_vi_refcnt <= 0 &&
+        (cls_peek == SPK_GUARD_CLASS_SPEAKER ||
+         cls_peek == SPK_GUARD_CLASS_COMBO ||
+         cls_peek == SPK_GUARD_CLASS_STEREO_EAR)) {
+        cap_state = SPK_GUARD_CAP_OVER;
+        out->openui_guard_cap_state = SPK_GUARD_CAP_OVER;
+        ALOGW("speaker guard: ampgain_cap(%d) > %d without active VI feedback, forcing %d dB",
+              out->openui_guard_cap_val, SPK_GUARD_CAP_MAX,
+              SPK_GUARD_ACDB_DEFAULT_DB);
+    }
+    db = spk_guard_class_db(cap_state, snd_device,
                             &cls, &acdb_id, &reason);
     if (db > first_db) {
         spk_guard_silence(out->format, buffer, bytes);
@@ -6763,7 +6823,7 @@ static void spk_guard_device_change(const struct audio_usecase *usecase,
                                 &new_cls, &acdb_id, &reason);
     if (old_cls == new_cls && old_db == new_db)
         return;
-    android_atomic_release_store(1, &out->openui_guard_restart);
+    android_atomic_release_store(SPK_GUARD_RESTART_HOLD, &out->openui_guard_restart);
     ALOGW("speaker guard: device change: class(%s -> %s) snd_device(%d: %s -> %d: %s): route held, restart: usecase(%d: %s)",
           spk_guard_class_str(old_cls), spk_guard_class_str(new_cls),
           usecase->out_snd_device,
@@ -6785,7 +6845,8 @@ static bool spk_guard_route_held(const struct audio_usecase *usecase)
     if (!openui_acdb_requested() || usecase->type != PCM_PLAYBACK)
         return false;
     out = usecase->stream.out;
-    if (out == NULL || android_atomic_acquire_load(&out->openui_guard_restart) == 0)
+    if (out == NULL ||
+        android_atomic_acquire_load(&out->openui_guard_restart) != SPK_GUARD_RESTART_HOLD)
         return false;
     android_atomic_inc(&spk_guard_route_held_count);
     ALOGW("speaker guard: route not enabled, restart pending: usecase(%d: %s)",
@@ -7226,6 +7287,8 @@ static int openui_stereo_check(struct audio_device *adev, struct stream_out *out
             in.voip = true;
         else if (uc->type == VOICE_CALL)
             in.call = true;
+        else if (uc->id == USECASE_AUDIO_SPKR_CALIB_TX)
+            continue;
         else if (uc->type == PCM_CAPTURE)
             in.capture = true;
         else if (out != NULL && uc->id == out->usecase && uc->stream.out == out)
@@ -7477,14 +7540,217 @@ static void openui_stereo_dump(int fd, const char *prefix, const struct stream_o
             out->openui_st_dsp.mono ? 1 : 0);
 }
 
+/*
+ * OpenUI: hostless VI feedback capture on PRI_MI2S_TX for TFA9874 TFADSP
+ * speaker protection. Active under adev->lock while any speaker device is on
+ * and ACDB calibration is enabled (unless persist.vendor.openui.tfa_vi=0).
+ */
+#define OPENUI_TFA_VI_PROP "persist.vendor.openui.tfa_vi"
+
+static bool openui_tfa_vi_is_speaker(snd_device_t snd_device)
+{
+    switch (snd_device) {
+    case SND_DEVICE_OUT_SPEAKER:
+    case SND_DEVICE_OUT_SPEAKER_REVERSE:
+    case SND_DEVICE_OUT_SPEAKER_SAFE:
+    case SND_DEVICE_OUT_VOICE_SPEAKER:
+    case SND_DEVICE_OUT_VOICE_SPEAKER_2:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool openui_tfa_vi_enabled(void)
+{
+    return openui_acdb_requested() && property_get_bool(OPENUI_TFA_VI_PROP, true);
+}
+
+/*
+ * Speaker devices holding a reference on VI feedback (one per device, taken
+ * on its first enable and given back on its last disable): a device whose
+ * start found VI off or failed takes none and gives none back.
+ */
+static bool openui_vi_ref_dev[SND_DEVICE_MAX];
+
+/* adev->lock held. False when VI feedback is not running on return. */
+static bool openui_tfa_vi_open(struct audio_device *adev, snd_device_t snd_device)
+{
+    static struct pcm_config pcm_cfg_vi = {
+        .channels = 2,
+        .rate = 48000,
+        .period_size = 256,
+        .period_count = 4,
+        .format = PCM_FORMAT_S16_LE,
+        .start_threshold = 0,
+        .stop_threshold = INT_MAX,
+        .avail_min = 0,
+    };
+    struct audio_usecase *uc_info_tx;
+    int pcm_dev_tx_id;
+
+    if (!openui_tfa_vi_enabled())
+        return adev->openui_vi_refcnt > 0;
+
+    if (adev->openui_vi_refcnt > 0) {
+        adev->openui_vi_refcnt++;
+        openui_vi_ref_dev[snd_device] = true;
+        return true;
+    }
+
+    pcm_dev_tx_id = platform_get_pcm_device_id(USECASE_AUDIO_SPKR_CALIB_TX,
+                                               PCM_CAPTURE);
+    if (pcm_dev_tx_id < 0) {
+        ALOGE("%s: OpenUI: invalid VI TX pcm device (%d)", __func__, pcm_dev_tx_id);
+        return false;
+    }
+
+    uc_info_tx = calloc(1, sizeof(*uc_info_tx));
+    if (!uc_info_tx)
+        return false;
+
+    uc_info_tx->id = USECASE_AUDIO_SPKR_CALIB_TX;
+    uc_info_tx->type = PCM_CAPTURE;
+    uc_info_tx->in_snd_device = SND_DEVICE_IN_CAPTURE_VI_FEEDBACK;
+    uc_info_tx->out_snd_device = SND_DEVICE_NONE;
+    uc_info_tx->in_app_type_cfg.sample_rate = 48000;
+    list_init(&uc_info_tx->device_list);
+
+    list_add_tail(&adev->usecase_list, &uc_info_tx->list);
+    if (enable_snd_device(adev, SND_DEVICE_IN_CAPTURE_VI_FEEDBACK) < 0) {
+        ALOGE("%s: OpenUI: VI feedback device not enabled", __func__);
+        list_remove(&uc_info_tx->list);
+        free(uc_info_tx);
+        return false;
+    }
+    if (enable_audio_route(adev, uc_info_tx) < 0) {
+        ALOGE("%s: OpenUI: VI feedback route not enabled", __func__);
+        goto err;
+    }
+
+    adev->openui_vi_pcm = pcm_open(adev->snd_card, pcm_dev_tx_id,
+                                   PCM_IN, &pcm_cfg_vi);
+    if (!adev->openui_vi_pcm || !pcm_is_ready(adev->openui_vi_pcm)) {
+        ALOGE("%s: OpenUI: VI pcm_open(%d) failed: %s", __func__, pcm_dev_tx_id,
+              adev->openui_vi_pcm ? pcm_get_error(adev->openui_vi_pcm) : "oom");
+        goto err;
+    }
+    if (pcm_start(adev->openui_vi_pcm) < 0) {
+        ALOGE("%s: OpenUI: VI pcm_start(%d) failed: %s", __func__, pcm_dev_tx_id,
+              pcm_get_error(adev->openui_vi_pcm));
+        goto err;
+    }
+
+    adev->openui_vi_refcnt = 1;
+    openui_vi_ref_dev[snd_device] = true;
+    ALOGI("%s: OpenUI: TFA VI feedback started: pcm(%d) rate(48000) ch(2) fmt(S16_LE)",
+          __func__, pcm_dev_tx_id);
+    return true;
+
+err:
+    if (adev->openui_vi_pcm) {
+        pcm_close(adev->openui_vi_pcm);
+        adev->openui_vi_pcm = NULL;
+    }
+    disable_audio_route(adev, uc_info_tx);
+    disable_snd_device(adev, SND_DEVICE_IN_CAPTURE_VI_FEEDBACK);
+    list_remove(&uc_info_tx->list);
+    free(uc_info_tx);
+    return false;
+}
+
+/*
+ * adev->lock held, VI feedback has just stopped or could not start. A
+ * playing stream on the speaker that was let above SPK_GUARD_CAP_MAX because
+ * VI was running gets the fail-safe figure at once and is restarted, so that
+ * spk_guard_confirm() works out its figure again without VI. After a failed
+ * start every such stream counts: during a re-route the device of the ones
+ * that go on playing is off for a moment.
+ */
+static void openui_tfa_vi_lost(struct audio_device *adev, bool start_failed)
+{
+    struct listnode *node;
+    struct audio_usecase *usecase;
+    struct stream_out *out;
+    int cls;
+
+    list_for_each(node, &adev->usecase_list) {
+        usecase = node_to_item(node, struct audio_usecase, list);
+        if (usecase->type != PCM_PLAYBACK)
+            continue;
+        out = usecase->stream.out;
+        /* Its device is being disabled: the stream is stopping, not losing VI. */
+        if (!start_failed &&
+            ((unsigned)usecase->out_snd_device >= SND_DEVICE_MAX ||
+             usecase->out_snd_device == SND_DEVICE_NONE ||
+             adev->snd_dev_ref_cnt[usecase->out_snd_device] <= 0))
+            continue;
+        if (out == NULL || !out->started ||
+            out->openui_guard_cap_state != SPK_GUARD_CAP_OK ||
+            out->openui_guard_cap_val <= SPK_GUARD_CAP_MAX)
+            continue;
+        cls = out->openui_guard_class;
+        if (cls != SPK_GUARD_CLASS_SPEAKER && cls != SPK_GUARD_CLASS_COMBO &&
+            cls != SPK_GUARD_CLASS_STEREO_EAR)
+            continue;
+        android_atomic_release_store(spk_guard_gain(SPK_GUARD_ACDB_DEFAULT_DB),
+                                     (volatile int32_t *)&out->openui_guard_q15);
+        android_atomic_release_store(SPK_GUARD_RESTART_HOLD, &out->openui_guard_restart);
+        ALOGW("speaker guard: VI feedback %s with ampgain_cap(%d) > %d: %d dB and restart: usecase(%d: %s)",
+              start_failed ? "not started" : "stopped",
+              out->openui_guard_cap_val, SPK_GUARD_CAP_MAX, SPK_GUARD_ACDB_DEFAULT_DB,
+              usecase->id, use_case_table[usecase->id]);
+    }
+}
+
+static void openui_tfa_vi_start(struct audio_device *adev, snd_device_t snd_device)
+{
+    if ((unsigned)snd_device >= SND_DEVICE_MAX || openui_vi_ref_dev[snd_device])
+        return;
+    if (!openui_tfa_vi_open(adev, snd_device))
+        openui_tfa_vi_lost(adev, true);
+}
+
+static void openui_tfa_vi_stop(struct audio_device *adev, snd_device_t snd_device)
+{
+    struct audio_usecase *uc_info_tx;
+
+    /* Only a device that took a reference gives one back. */
+    if ((unsigned)snd_device >= SND_DEVICE_MAX || !openui_vi_ref_dev[snd_device])
+        return;
+    openui_vi_ref_dev[snd_device] = false;
+    if (adev->openui_vi_refcnt <= 0)
+        return;
+
+    adev->openui_vi_refcnt--;
+    if (adev->openui_vi_refcnt > 0)
+        return;
+
+    if (adev->openui_vi_pcm) {
+        pcm_close(adev->openui_vi_pcm);
+        adev->openui_vi_pcm = NULL;
+    }
+
+    uc_info_tx = get_usecase_from_list(adev, USECASE_AUDIO_SPKR_CALIB_TX);
+    disable_snd_device(adev, SND_DEVICE_IN_CAPTURE_VI_FEEDBACK);
+    if (uc_info_tx) {
+        disable_audio_route(adev, uc_info_tx);
+        list_remove(&uc_info_tx->list);
+        free(uc_info_tx);
+    }
+    ALOGI("%s: OpenUI: TFA VI feedback stopped", __func__);
+    openui_tfa_vi_lost(adev, false);
+}
+
 static void openui_stereo_dump_device(int fd, const struct audio_device *adev)
 {
-    dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld) failed(%d) config(%d)\n",
+    dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld) failed(%d) config(%d) vi_refcnt(%d)\n",
             property_get_bool(OPENUI_STEREO_PROP, true) ? 1 : 0, adev->openui_rotation,
             adev->screen_off ? 1 : 0, (int)adev->mode,
             (long long)openui_stereo_wait_left_ms(openui_boottime_ns(),
                                                   adev->openui_call_end_ns),
-            adev->openui_st_failed ? 1 : 0, openui_stereo_config_loaded() ? 1 : 0);
+            adev->openui_st_failed ? 1 : 0, openui_stereo_config_loaded() ? 1 : 0,
+            adev->openui_vi_refcnt);
 }
 
 

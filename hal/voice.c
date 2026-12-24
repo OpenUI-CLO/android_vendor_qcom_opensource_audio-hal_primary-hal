@@ -235,6 +235,11 @@ int voice_start_usecase(struct audio_device *adev, audio_usecase_t usecase_id)
               use_case_table[usecase_id]);
         return -ENOSYS;
     }
+    if (openui_speaker_cap_unsafe()) {
+        ALOGE("OpenUI: voice call refused, speaker unprotected without ACDB: usecase(%s)",
+              use_case_table[usecase_id]);
+        return -ENOSYS;
+    }
 
     ALOGD("%s: enter usecase:%s", __func__, use_case_table[usecase_id]);
 
@@ -718,6 +723,11 @@ int voice_start_call(struct audio_device *adev)
     /* OpenUI: refused before the call state changes, see voice_start_usecase(). */
     if (openui_acdb_requested()) {
         ALOGE("OpenUI: voice call refused with ACDB: usecase(%s)",
+              use_case_table[USECASE_VOICE_CALL]);
+        return -ENOSYS;
+    }
+    if (openui_speaker_cap_unsafe()) {
+        ALOGE("OpenUI: voice call refused, speaker unprotected without ACDB: usecase(%s)",
               use_case_table[USECASE_VOICE_CALL]);
         return -ENOSYS;
     }
