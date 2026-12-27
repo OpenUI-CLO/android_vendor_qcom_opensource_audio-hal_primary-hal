@@ -1188,9 +1188,11 @@ static snd_device_t openui_stereo_derive(struct audio_device *adev,
 static bool openui_tfa_vi_is_speaker(snd_device_t snd_device);
 static void openui_tfa_vi_start(struct audio_device *adev, snd_device_t snd_device);
 static void openui_tfa_vi_stop(struct audio_device *adev, snd_device_t snd_device);
+static void openui_us_drop_client(struct audio_device *adev);
 static void openui_us_init(struct audio_device *adev);
 static void openui_us_deinit(struct audio_device *adev);
 static void openui_us_stop_locked(struct audio_device *adev);
+static bool openui_us_is_headphone_device(snd_device_t snd_device);
 static void openui_us_restore_shared_locked(struct audio_device *adev, snd_device_t snd_device);
 
 int enable_audio_route(struct audio_device *adev,
@@ -1409,6 +1411,13 @@ int enable_snd_device(struct audio_device *adev,
         if (snd_device == SND_DEVICE_OUT_BT_A2DP)
             audio_extn_a2dp_set_source_backend_cfg();
         return 0;
+    }
+
+    if (adev->openui_us_active && openui_us_is_headphone_device(snd_device)) {
+        ALOGI("%s: stopping ultrasound proximity before enabling headphones (%s)",
+              __func__, device_name);
+        openui_us_stop_locked(adev);
+        openui_us_drop_client(adev);
     }
 
     if (audio_extn_spkr_prot_is_enabled())
@@ -7100,10 +7109,11 @@ static bool spk_mono_snd_device(snd_device_t snd_device)
            snd_device == SND_DEVICE_OUT_SPEAKER_SAFE;
 }
 
-/* The only layout spk_mono_apply() knows. */
+/* The layouts spk_mono_apply() and openui_stereo_apply() know. */
 static bool spk_mono_format(const struct stream_out *out)
 {
-    return out->format == AUDIO_FORMAT_PCM_16_BIT &&
+    return (out->format == AUDIO_FORMAT_PCM_16_BIT ||
+            out->format == AUDIO_FORMAT_PCM_24_BIT_PACKED) &&
            out->channel_mask == AUDIO_CHANNEL_OUT_STEREO;
 }
 
@@ -7213,15 +7223,25 @@ static void spk_mono_dump(int fd, const char *prefix, const struct stream_out *o
             platform_get_snd_device_name(out->openui_mono_snd));
 }
 
-/* 16 bit stereo PCM: the average of each frame into both of its samples. */
-static void spk_mono_apply(void *buffer, size_t bytes)
+/* 16-bit or 24-bit packed stereo PCM: the average of each frame into both of its samples. */
+static void spk_mono_apply(audio_format_t format, void *buffer, size_t bytes)
 {
-    int16_t *p = (int16_t *)buffer;
     size_t i;
-    const size_t frames = bytes / (2 * sizeof(int16_t));
 
     if (buffer == NULL)
         return;
+    if (format == AUDIO_FORMAT_PCM_24_BIT_PACKED) {
+        uint8_t *p = (uint8_t *)buffer;
+        const size_t frames = bytes / 6;
+        for (i = 0; i < frames; i++, p += 6) {
+            const int32_t m = (openui_stereo_read_s24(p) + openui_stereo_read_s24(p + 3)) / 2;
+            openui_stereo_write_s24(p, m);
+            openui_stereo_write_s24(p + 3, m);
+        }
+        return;
+    }
+    int16_t *p = (int16_t *)buffer;
+    const size_t frames = bytes / (2 * sizeof(int16_t));
     for (i = 0; i < frames; i++, p += 2) {
         /* -65536..65534 before the division, -32768..32767 after */
         const int32_t m = ((int32_t)p[0] + (int32_t)p[1]) / 2;
@@ -7275,6 +7295,31 @@ void openui_stereo_call_ended(struct audio_device *adev)
 #define OPENUI_STEREO_INVERT_PROP "persist.vendor.openui.stereo_ear_invert"
 #define OPENUI_STEREO_TRIM_PROP "persist.vendor.openui.stereo_ear_trim_db"
 #define OPENUI_STEREO_DELAY_PROP "persist.vendor.openui.stereo_ear_delay_ms"
+#define OPENUI_AUDIO_EQ_PROP "persist.vendor.openui.audio_eq"
+#define OPENUI_AUDIO_HIRES_PROP "persist.vendor.openui.audio_hires_upscale"
+
+/* Live runtime toggles updated via AudioManager.setParameters() (-1 = follow property). */
+static volatile int g_openui_stereo_ear = -1;
+static volatile int g_openui_audio_eq = -1;
+static volatile int g_openui_audio_hires = -1;
+
+static bool openui_stereo_enabled_now(void)
+{
+    int v = g_openui_stereo_ear;
+    return v >= 0 ? (v != 0) : property_get_bool(OPENUI_STEREO_PROP, true);
+}
+
+static bool openui_audio_eq_enabled_now(void)
+{
+    int v = g_openui_audio_eq;
+    return v >= 0 ? (v != 0) : property_get_bool(OPENUI_AUDIO_EQ_PROP, true);
+}
+
+static bool openui_audio_hires_enabled_now(void)
+{
+    int v = g_openui_audio_hires;
+    return v >= 0 ? (v != 0) : property_get_bool(OPENUI_AUDIO_HIRES_PROP, false);
+}
 #define OPENUI_STEREO_RESTART_GAP_NS 1000000000LL
 
 static bool openui_speaker_alone(struct listnode *devices)
@@ -7304,7 +7349,7 @@ static int openui_stereo_check(struct audio_device *adev, struct stream_out *out
     struct listnode *node;
 
     memset(&in, 0, sizeof(in));
-    in.prop = property_get_bool(OPENUI_STEREO_PROP, true);
+    in.prop = openui_stereo_enabled_now();
     if (!in.prop) {
         /* turning the property off clears a failure; nothing else to look at */
         adev->openui_st_failed = false;
@@ -7486,6 +7531,8 @@ static void openui_stereo_start(struct audio_device *adev, struct stream_out *ou
                            openui_stereo_mono_for(out->openui_st_rotation),
                            openui_stereo_swap_for(out->openui_st_rotation, out->openui_st_invert),
                            out->openui_st_trim_db, out->openui_st_delay_ms);
+    openui_stereo_set_eq(&out->openui_st_dsp, openui_audio_eq_enabled_now());
+    openui_stereo_set_hires(&out->openui_st_dsp, openui_audio_hires_enabled_now());
     openui_stereo_state(out, state, sizeof(state));
     ALOGI("OpenUI stereo: stream start: %s rotation(%d) swap(%d) trim(%d) delay(%d) mono(%d): usecase(%d: %s)",
           state, out->openui_st_rotation, out->openui_st_dsp.swap ? 1 : 0,
@@ -7626,10 +7673,20 @@ static void openui_stereo_failed(struct audio_device *adev, struct stream_out *o
 /* out->lock held, after the guard and the mono downmix. */
 static void openui_stereo_apply(struct stream_out *out, void *buffer, size_t bytes)
 {
-    const size_t frames = bytes / (2 * sizeof(int16_t));
-
     if (!spk_mono_format(out))
         return;
+    /* Apply live OpenUI EQ / Hi-Res toggles on every buffer for instant A/B response. */
+    openui_stereo_set_eq(&out->openui_st_dsp, openui_audio_eq_enabled_now());
+    openui_stereo_set_hires(&out->openui_st_dsp, openui_audio_hires_enabled_now());
+    if (out->format == AUDIO_FORMAT_PCM_24_BIT_PACKED) {
+        const size_t frames = bytes / 6;
+        if (out->openui_st_on && out->openui_mono_snd == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO)
+            openui_stereo_process_s24(&out->openui_st_dsp, (uint8_t *)buffer, frames);
+        else if (out->openui_st_unsure)
+            openui_stereo_filter_only_s24(&out->openui_st_dsp, (uint8_t *)buffer, frames);
+        return;
+    }
+    const size_t frames = bytes / (2 * sizeof(int16_t));
     /* openui_mono_snd: a later look than openui_st_on when the follow could not look */
     if (out->openui_st_on && out->openui_mono_snd == SND_DEVICE_OUT_SPEAKER_AND_HANDSET_STEREO)
         openui_stereo_process(&out->openui_st_dsp, (int16_t *)buffer, frames);
@@ -7936,6 +7993,44 @@ static bool openui_us_is_earpiece_device(snd_device_t d)
     }
 }
 
+static bool openui_us_is_headphone_device(snd_device_t snd_device)
+{
+    switch (snd_device) {
+    case SND_DEVICE_OUT_HEADPHONES:
+    case SND_DEVICE_OUT_HEADPHONES_44_1:
+    case SND_DEVICE_OUT_HEADPHONES_HIFI_FILTER:
+    case SND_DEVICE_OUT_VOICE_HEADPHONES:
+    case SND_DEVICE_OUT_VOICE_HEADSET:
+    case SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES:
+    case SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES_HIFI_FILTER:
+    case SND_DEVICE_OUT_LINE:
+    case SND_DEVICE_OUT_SPEAKER_AND_LINE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool openui_us_headphones_in_use_locked(struct audio_device *adev)
+{
+    static const snd_device_t hph_devs[] = {
+        SND_DEVICE_OUT_HEADPHONES,
+        SND_DEVICE_OUT_HEADPHONES_44_1,
+        SND_DEVICE_OUT_HEADPHONES_HIFI_FILTER,
+        SND_DEVICE_OUT_VOICE_HEADPHONES,
+        SND_DEVICE_OUT_VOICE_HEADSET,
+        SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES,
+        SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES_HIFI_FILTER,
+        SND_DEVICE_OUT_LINE,
+        SND_DEVICE_OUT_SPEAKER_AND_LINE,
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(hph_devs); i++) {
+        if (hph_devs[i] < SND_DEVICE_MAX && adev->snd_dev_ref_cnt[hph_devs[i]] > 0)
+            return true;
+    }
+    return false;
+}
+
 static bool openui_us_earpiece_in_use_locked(struct audio_device *adev)
 {
     static const snd_device_t ear_devs[] = {
@@ -8005,6 +8100,11 @@ static int openui_us_start_locked(struct audio_device *adev)
 
     if (adev->openui_us_active)
         return 0;
+    if (openui_us_headphones_in_use_locked(adev)) {
+        /* WCD937x shares RX INT0 between HPHL and EAR_RDAC; do not hijack RX0 during wired audio. */
+        ALOGI("%s: skipping ultrasound proximity while wired headphones are active", __func__);
+        return -EBUSY;
+    }
     if (!adev->mixer || adev->card_status == CARD_STATUS_OFFLINE)
         return -ENODEV;
     if (!mixer_get_ctl_by_name(adev->mixer, "Ultrasound Rx Port")) {
@@ -8101,7 +8201,7 @@ static void openui_us_stop_locked(struct audio_device *adev)
         if (adev_get_active_input(adev) == NULL)
             openui_us_set_int(adev->mixer, "ADC3_MIXER Switch", 0);
 
-        openui_us_set_int(adev->mixer, "RX_RX0 Mix Digital Volume", 0);
+        openui_us_set_int(adev->mixer, "RX_RX0 Mix Digital Volume", 84);
         openui_us_set_enum(adev->mixer, "RX INT0_2 MUX", "ZERO");
         openui_us_set_enum(adev->mixer, "RX_MACRO RX2 MUX", "ZERO");
         if (!openui_us_earpiece_in_use_locked(adev)) {
@@ -8139,6 +8239,15 @@ static void openui_us_stop_locked(struct audio_device *adev)
     }
 }
 
+/* The ultrasound was stopped from this side: makes the thread hang up the client. */
+static void openui_us_drop_client(struct audio_device *adev)
+{
+    const char b = OPENUI_US_PIPE_DROP;
+
+    if (adev->openui_us_stop_pipe[1] >= 0)
+        (void)write(adev->openui_us_stop_pipe[1], &b, 1);
+}
+
 static void *openui_us_thread_fn(void *arg)
 {
     struct audio_device *adev = (struct audio_device *)arg;
@@ -8171,9 +8280,9 @@ static void *openui_us_thread_fn(void *arg)
             char b = 0;
             if (read(adev->openui_us_stop_pipe[0], &b, 1) <= 0 || b != OPENUI_US_PIPE_DROP)
                 break;
-            /* The card went offline: hang up so the sensors HAL reconnects and starts again. */
+            /* Stopped from this side: hang up so the sensors HAL reconnects and starts again. */
             if (client_fd >= 0) {
-                ALOGI("%s: sound card offline: dropping the ultrasound client", __func__);
+                ALOGI("%s: ultrasound stopped by the HAL: dropping the client", __func__);
                 close(client_fd);
                 client_fd = -1;
             }
@@ -8303,8 +8412,8 @@ static void openui_us_deinit(struct audio_device *adev)
 
 static void openui_stereo_dump_device(int fd, const struct audio_device *adev)
 {
-    dprintf(fd, "OpenUI stereo device: prop(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld) failed(%d) config(%d) vi_refcnt(%d)\n",
-            property_get_bool(OPENUI_STEREO_PROP, true) ? 1 : 0, adev->openui_rotation,
+    dprintf(fd, "OpenUI stereo device: enabled(%d) rotation(%d) screen_off(%d) mode(%d) wait_left_ms(%lld) failed(%d) config(%d) vi_refcnt(%d)\n",
+            openui_stereo_enabled_now() ? 1 : 0, adev->openui_rotation,
             adev->screen_off ? 1 : 0, (int)adev->mode,
             (long long)openui_stereo_wait_left_ms(openui_boottime_ns(),
                                                   adev->openui_call_end_ns),
@@ -8518,7 +8627,7 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
     if (spk_mono_follow(adev, out))
         spk_guard_silence(out->format, (void *)buffer, bytes);
     if (spk_mono_active(out))
-        spk_mono_apply((void *)buffer, bytes);
+        spk_mono_apply(out->format, (void *)buffer, bytes);
     /* OpenUI stereo: speaker channel to frame[0], filtered earpiece to frame[1] */
     openui_stereo_apply(out, (void *)buffer, bytes);
 
@@ -11360,6 +11469,19 @@ static int adev_set_parameters(struct audio_hw_device *dev, const char *kvpairs)
     /* notify adev and input/output streams on the snd card status */
     adev_snd_mon_cb((void *)adev, parms);
 
+    if (str_parms_get_int(parms, "openui_stereo_ear", &val) >= 0) {
+        g_openui_stereo_ear = val ? 1 : 0;
+        ALOGI("OpenUI sound: live stereo_ear=%d", g_openui_stereo_ear);
+    }
+    if (str_parms_get_int(parms, "openui_audio_eq", &val) >= 0) {
+        g_openui_audio_eq = val ? 1 : 0;
+        ALOGI("OpenUI sound: live audio_eq=%d", g_openui_audio_eq);
+    }
+    if (str_parms_get_int(parms, "openui_audio_hires", &val) >= 0) {
+        g_openui_audio_hires = val ? 1 : 0;
+        ALOGI("OpenUI sound: live audio_hires=%d", g_openui_audio_hires);
+    }
+
     ret = str_parms_get_str(parms, "SND_CARD_STATUS", value, sizeof(value));
     if (ret >= 0) {
         list_for_each(node, &adev->active_outputs_list) {
@@ -11378,6 +11500,13 @@ static int adev_set_parameters(struct audio_hw_device *dev, const char *kvpairs)
     }
 
     pthread_mutex_lock(&adev->lock);
+    if (str_parms_get_int(parms, "openui_hifi_wired", &val) >= 0 && adev->mixer) {
+        bool hifi = (val != 0);
+        openui_us_set_enum(adev->mixer, "RX HPH Mode", hifi ? "CLS_H_HIFI" : "CLS_H_LOHIFI");
+        openui_us_set_int(adev->mixer, "HiFi Filter", hifi ? 1 : 0);
+        ALOGI("OpenUI sound: live hifi_wired=%d (%s)", hifi ? 1 : 0,
+              hifi ? "CLS_H_HIFI" : "CLS_H_LOHIFI");
+    }
     ret = str_parms_get_str(parms, "BT_SCO", value, sizeof(value));
     if (ret >= 0) {
         /* When set to false, HAL should disable EC and NS */
@@ -13031,10 +13160,7 @@ static void adev_snd_mon_cb(void *cookie, struct str_parms *parms)
                 audio_extn_sco_reset_configuration();
                 openui_us_stop_locked(adev);
                 adev->openui_us_cal_loaded = false;
-                if (adev->openui_us_stop_pipe[1] >= 0) {
-                    char b = OPENUI_US_PIPE_DROP;
-                    (void)write(adev->openui_us_stop_pipe[1], &b, 1);
-                }
+                openui_us_drop_client(adev);
             }
         } else if (is_ext_device_status) {
             platform_set_parameters(adev->platform, parms);

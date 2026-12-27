@@ -205,14 +205,78 @@ struct openui_stereo_biquad {
 
 struct openui_stereo_dsp {
     struct openui_stereo_biquad hpf[2];
+    struct openui_stereo_biquad spk_eq[3]; /* low shelf, mid presence, high shelf */
+    struct openui_stereo_biquad ear_eq[2]; /* mid presence, high shelf */
+    struct openui_stereo_biquad exc_hp[2]; /* Hi-Res harmonic exciter pre/post HPF (spk, ear) */
+    bool eq_enabled;
+    bool hires_upscale;     /* clean-room high-frequency harmonic restoration */
     int32_t trim_q15;       /* earpiece gain, 32768 = 0 dB */
     int delay;              /* frames: > 0 the earpiece later, < 0 the speaker later */
     int ring_len;
     int ring_pos;
     bool mono;
     bool swap;
-    int16_t ring[OPENUI_STEREO_RING];
+    int32_t ring[OPENUI_STEREO_RING];
 };
+
+/* RBJ Audio EQ Cookbook: peaking EQ biquad, normalised by a0. */
+static inline void openui_stereo_peaking_design(struct openui_stereo_biquad *bq,
+                                                double fs, double fc, double q, double gain_db)
+{
+    const double A = pow(10.0, gain_db / 40.0);
+    const double w0 = 2.0 * OPENUI_STEREO_PI * fc / fs;
+    const double c = cos(w0);
+    const double alpha = sin(w0) / (2.0 * q);
+    const double a0 = 1.0 + alpha / A;
+
+    bq->b0 = (1.0 + alpha * A) / a0;
+    bq->b1 = (-2.0 * c) / a0;
+    bq->b2 = (1.0 - alpha * A) / a0;
+    bq->a1 = (-2.0 * c) / a0;
+    bq->a2 = (1.0 - alpha / A) / a0;
+    bq->s1 = 0.0;
+    bq->s2 = 0.0;
+}
+
+/* RBJ Audio EQ Cookbook: low-shelf biquad (slope S = q), normalised by a0. */
+static inline void openui_stereo_lowshelf_design(struct openui_stereo_biquad *bq,
+                                                 double fs, double fc, double q, double gain_db)
+{
+    const double A = pow(10.0, gain_db / 40.0);
+    const double w0 = 2.0 * OPENUI_STEREO_PI * fc / fs;
+    const double c = cos(w0);
+    const double alpha = sin(w0) / (2.0 * q);
+    const double two_sqrtA_alpha = 2.0 * sqrt(A) * alpha;
+    const double a0 = (A + 1.0) + (A - 1.0) * c + two_sqrtA_alpha;
+
+    bq->b0 = (A * ((A + 1.0) - (A - 1.0) * c + two_sqrtA_alpha)) / a0;
+    bq->b1 = (2.0 * A * ((A - 1.0) - (A + 1.0) * c)) / a0;
+    bq->b2 = (A * ((A + 1.0) - (A - 1.0) * c - two_sqrtA_alpha)) / a0;
+    bq->a1 = (-2.0 * ((A - 1.0) + (A + 1.0) * c)) / a0;
+    bq->a2 = ((A + 1.0) + (A - 1.0) * c - two_sqrtA_alpha) / a0;
+    bq->s1 = 0.0;
+    bq->s2 = 0.0;
+}
+
+/* RBJ Audio EQ Cookbook: high-shelf biquad, normalised by a0. */
+static inline void openui_stereo_highshelf_design(struct openui_stereo_biquad *bq,
+                                                  double fs, double fc, double q, double gain_db)
+{
+    const double A = pow(10.0, gain_db / 40.0);
+    const double w0 = 2.0 * OPENUI_STEREO_PI * fc / fs;
+    const double c = cos(w0);
+    const double alpha = sin(w0) / (2.0 * q);
+    const double two_sqrtA_alpha = 2.0 * sqrt(A) * alpha;
+    const double a0 = (A + 1.0) - (A - 1.0) * c + two_sqrtA_alpha;
+
+    bq->b0 = (A * ((A + 1.0) + (A - 1.0) * c + two_sqrtA_alpha)) / a0;
+    bq->b1 = (-2.0 * A * ((A - 1.0) + (A + 1.0) * c)) / a0;
+    bq->b2 = (A * ((A + 1.0) + (A - 1.0) * c - two_sqrtA_alpha)) / a0;
+    bq->a1 = (2.0 * ((A - 1.0) - (A + 1.0) * c)) / a0;
+    bq->a2 = ((A + 1.0) - (A - 1.0) * c - two_sqrtA_alpha) / a0;
+    bq->s1 = 0.0;
+    bq->s2 = 0.0;
+}
 
 /* High-pass section (bilinear, prewarped at fc), normalised by a0. */
 static inline void openui_stereo_hpf_design(struct openui_stereo_biquad *bq,
@@ -255,6 +319,14 @@ static inline void openui_stereo_dsp_reset(struct openui_stereo_dsp *d)
     for (i = 0; i < 2; i++) {
         d->hpf[i].s1 = 0.0;
         d->hpf[i].s2 = 0.0;
+        d->ear_eq[i].s1 = 0.0;
+        d->ear_eq[i].s2 = 0.0;
+        d->exc_hp[i].s1 = 0.0;
+        d->exc_hp[i].s2 = 0.0;
+    }
+    for (i = 0; i < 3; i++) {
+        d->spk_eq[i].s1 = 0.0;
+        d->spk_eq[i].s2 = 0.0;
     }
     d->ring_pos = 0;
     memset(d->ring, 0, sizeof(d->ring));
@@ -271,12 +343,50 @@ static inline void openui_stereo_dsp_init(struct openui_stereo_dsp *d, bool mono
                              1.0 / (2.0 * cos(OPENUI_STEREO_PI / 8.0)));
     openui_stereo_hpf_design(&d->hpf[1], OPENUI_STEREO_RATE, OPENUI_STEREO_HPF_HZ,
                              1.0 / (2.0 * cos(3.0 * OPENUI_STEREO_PI / 8.0)));
+    /* Flagship-style 3-band richness EQ: warm bass body, vocal clarity, crisp air. */
+    openui_stereo_lowshelf_design(&d->spk_eq[0], OPENUI_STEREO_RATE, 110.0, 0.707, 2.2);
+    openui_stereo_peaking_design(&d->spk_eq[1], OPENUI_STEREO_RATE, 2800.0, 1.0, 1.5);
+    openui_stereo_highshelf_design(&d->spk_eq[2], OPENUI_STEREO_RATE, 9500.0, 0.707, 2.0);
+    openui_stereo_peaking_design(&d->ear_eq[0], OPENUI_STEREO_RATE, 2800.0, 1.0, 1.2);
+    openui_stereo_highshelf_design(&d->ear_eq[1], OPENUI_STEREO_RATE, 9500.0, 0.707, 1.8);
+    /* Hi-Res harmonic exciter (clean-room DSEE-inspired air/detail restoration > 7.5 kHz). */
+    openui_stereo_hpf_design(&d->exc_hp[0], OPENUI_STEREO_RATE, 7500.0, 0.707);
+    openui_stereo_hpf_design(&d->exc_hp[1], OPENUI_STEREO_RATE, 7500.0, 0.707);
+    d->eq_enabled = true;
+    d->hires_upscale = false;
     d->trim_q15 = (int32_t)lround(32768.0 * pow(10.0, -(double)trim_db / 20.0));
     d->delay = delay_ms * (OPENUI_STEREO_RATE / 1000);
     d->ring_len = d->delay < 0 ? -d->delay : d->delay;
     d->mono = mono;
     d->swap = mono ? false : swap;
     openui_stereo_dsp_reset(d);
+}
+
+static inline void openui_stereo_set_eq(struct openui_stereo_dsp *d, bool enabled)
+{
+    d->eq_enabled = enabled;
+}
+
+static inline void openui_stereo_set_hires(struct openui_stereo_dsp *d, bool enabled)
+{
+    d->hires_upscale = enabled;
+}
+
+/*
+ * Harmonic exciter, off by default: tanh() at 48 kHz without oversampling, so
+ * the third harmonic of anything above 8 kHz folds back into the audible band.
+ */
+static inline double openui_stereo_exciter_run_scale(struct openui_stereo_biquad *hp,
+                                                     double y, double scale)
+{
+    const double hi = openui_stereo_biquad_run(hp, y) / scale;
+    const double harm = tanh(hi * 2.4) - hi;
+    return y + harm * (scale * 0.14);
+}
+
+static inline double openui_stereo_exciter_run(struct openui_stereo_biquad *hp, double y)
+{
+    return openui_stereo_exciter_run_scale(hp, y, 32768.0);
 }
 
 static inline int16_t openui_stereo_sat16(double v)
@@ -288,10 +398,34 @@ static inline int16_t openui_stereo_sat16(double v)
     return (int16_t)(v >= 0.0 ? v + 0.5 : v - 0.5);
 }
 
-/* A delay of exactly ring_len frames (none when ring_len is 0). */
-static inline int16_t openui_stereo_delay_run(struct openui_stereo_dsp *d, int16_t x)
+static inline int32_t openui_stereo_sat24(double v)
 {
-    int16_t y;
+    if (v >= 8388607.0)
+        return 8388607;
+    if (v <= -8388608.0)
+        return -8388608;
+    return (int32_t)(v >= 0.0 ? v + 0.5 : v - 0.5);
+}
+
+static inline int32_t openui_stereo_read_s24(const uint8_t *p)
+{
+    int32_t v = (int32_t)p[0] | ((int32_t)p[1] << 8) | ((int32_t)p[2] << 16);
+    if (v & 0x800000)
+        v |= ~0xFFFFFF;
+    return v;
+}
+
+static inline void openui_stereo_write_s24(uint8_t *p, int32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+}
+
+/* A delay of exactly ring_len frames (none when ring_len is 0). */
+static inline int32_t openui_stereo_delay_run(struct openui_stereo_dsp *d, int32_t x)
+{
+    int32_t y;
 
     if (d->ring_len <= 0)
         return x;
@@ -302,11 +436,66 @@ static inline int16_t openui_stereo_delay_run(struct openui_stereo_dsp *d, int16
     return y;
 }
 
-/* The earpiece sample: high-pass, then the trim, saturated. */
+/* Soft-knee limiter above -1.5 dBFS to keep EQ punchy without harsh digital clipping. */
+static inline int16_t openui_stereo_softclip16(double v)
+{
+    const double knee = 27500.0;
+    const double maxv = 32767.0;
+    double av = fabs(v);
+
+    if (av > knee) {
+        double over = (av - knee) / (maxv - knee);
+        av = knee + (maxv - knee) * tanh(over);
+        v = v >= 0.0 ? av : -av;
+    }
+    return openui_stereo_sat16(v);
+}
+
+static inline int32_t openui_stereo_softclip24(double v)
+{
+    const double knee = 7040000.0;
+    const double maxv = 8388607.0;
+    double av = fabs(v);
+
+    if (av > knee) {
+        double over = (av - knee) / (maxv - knee);
+        av = knee + (maxv - knee) * tanh(over);
+        v = v >= 0.0 ? av : -av;
+    }
+    return openui_stereo_sat24(v);
+}
+
+/* The speaker sample: optional 3-band flagship EQ + Hi-Res harmonic exciter + soft limiter. */
+static inline int16_t openui_stereo_spk(struct openui_stereo_dsp *d, int16_t x)
+{
+    if (!d->eq_enabled && !d->hires_upscale)
+        return x;
+    double y = (double)x * 0.841395; /* -1.5 dB pre-trim */
+    if (d->eq_enabled) {
+        y = openui_stereo_biquad_run(&d->spk_eq[0], y);
+        y = openui_stereo_biquad_run(&d->spk_eq[1], y);
+        y = openui_stereo_biquad_run(&d->spk_eq[2], y);
+    }
+    if (d->hires_upscale)
+        y = openui_stereo_exciter_run(&d->exc_hp[0], y);
+    return openui_stereo_softclip16(y);
+}
+
+/* The earpiece sample: high-pass, optional matching EQ + exciter, trim, soft-limited. */
 static inline int16_t openui_stereo_ear(struct openui_stereo_dsp *d, int16_t x)
 {
-    return openui_stereo_sat16(openui_stereo_hpf_run(d, (double)x) *
-                               (double)d->trim_q15 / 32768.0);
+    double y = openui_stereo_hpf_run(d, (double)x);
+
+    if (d->eq_enabled || d->hires_upscale) {
+        y *= 0.841395; /* -1.5 dB pre-trim */
+        if (d->eq_enabled) {
+            y = openui_stereo_biquad_run(&d->ear_eq[0], y);
+            y = openui_stereo_biquad_run(&d->ear_eq[1], y);
+        }
+        if (d->hires_upscale)
+            y = openui_stereo_exciter_run(&d->exc_hp[1], y);
+    }
+    return openui_stereo_softclip16(y * (double)d->trim_q15 / 32768.0);
 }
 
 /* Long silence would leave the filter state subnormal. */
@@ -319,6 +508,20 @@ static inline void openui_stereo_flush_tiny(struct openui_stereo_dsp *d)
             d->hpf[i].s1 = 0.0;
         if (fabs(d->hpf[i].s2) < 1e-20)
             d->hpf[i].s2 = 0.0;
+        if (fabs(d->ear_eq[i].s1) < 1e-20)
+            d->ear_eq[i].s1 = 0.0;
+        if (fabs(d->ear_eq[i].s2) < 1e-20)
+            d->ear_eq[i].s2 = 0.0;
+        if (fabs(d->exc_hp[i].s1) < 1e-20)
+            d->exc_hp[i].s1 = 0.0;
+        if (fabs(d->exc_hp[i].s2) < 1e-20)
+            d->exc_hp[i].s2 = 0.0;
+    }
+    for (i = 0; i < 3; i++) {
+        if (fabs(d->spk_eq[i].s1) < 1e-20)
+            d->spk_eq[i].s1 = 0.0;
+        if (fabs(d->spk_eq[i].s2) < 1e-20)
+            d->spk_eq[i].s2 = 0.0;
     }
 }
 
@@ -330,23 +533,24 @@ static inline void openui_stereo_process(struct openui_stereo_dsp *d, int16_t *p
     if (p == NULL)
         return;
     for (i = 0; i < frames; i++, p += 2) {
-        int16_t spk, ear_in;
+        int16_t spk_in, ear_in;
 
         if (d->mono) {
             /* -65536..65534 before the division, -32768..32767 after */
             const int16_t m = (int16_t)(((int32_t)p[0] + (int32_t)p[1]) / 2);
-            spk = m;
+            spk_in = m;
             ear_in = m;
         } else {
-            spk = d->swap ? p[1] : p[0];
+            spk_in = d->swap ? p[1] : p[0];
             ear_in = d->swap ? p[0] : p[1];
         }
+        int16_t spk = openui_stereo_spk(d, spk_in);
         int16_t ear = openui_stereo_ear(d, ear_in);
 
         if (d->delay > 0)
-            ear = openui_stereo_delay_run(d, ear);
+            ear = (int16_t)openui_stereo_delay_run(d, ear);
         else if (d->delay < 0)
-            spk = openui_stereo_delay_run(d, spk);
+            spk = (int16_t)openui_stereo_delay_run(d, spk);
         p[0] = spk;
         p[1] = ear;
     }
@@ -362,6 +566,81 @@ static inline void openui_stereo_filter_only(struct openui_stereo_dsp *d, int16_
         return;
     for (i = 0; i < frames; i++, p += 2)
         p[1] = openui_stereo_ear(d, p[1]);
+    openui_stereo_flush_tiny(d);
+}
+
+/* 24-bit packed (S24_3LE) speaker + earpiece DSP in 64-bit double precision. */
+static inline int32_t openui_stereo_spk24(struct openui_stereo_dsp *d, int32_t x)
+{
+    if (!d->eq_enabled && !d->hires_upscale)
+        return x;
+    double y = (double)x * 0.841395;
+    if (d->eq_enabled) {
+        y = openui_stereo_biquad_run(&d->spk_eq[0], y);
+        y = openui_stereo_biquad_run(&d->spk_eq[1], y);
+        y = openui_stereo_biquad_run(&d->spk_eq[2], y);
+    }
+    if (d->hires_upscale)
+        y = openui_stereo_exciter_run_scale(&d->exc_hp[0], y, 8388608.0);
+    return openui_stereo_softclip24(y);
+}
+
+static inline int32_t openui_stereo_ear24(struct openui_stereo_dsp *d, int32_t x)
+{
+    double y = openui_stereo_hpf_run(d, (double)x);
+
+    if (d->eq_enabled || d->hires_upscale) {
+        y *= 0.841395;
+        if (d->eq_enabled) {
+            y = openui_stereo_biquad_run(&d->ear_eq[0], y);
+            y = openui_stereo_biquad_run(&d->ear_eq[1], y);
+        }
+        if (d->hires_upscale)
+            y = openui_stereo_exciter_run_scale(&d->exc_hp[1], y, 8388608.0);
+    }
+    return openui_stereo_softclip24(y * (double)d->trim_q15 / 32768.0);
+}
+
+static inline void openui_stereo_process_s24(struct openui_stereo_dsp *d, uint8_t *p, size_t frames)
+{
+    size_t i;
+
+    if (p == NULL)
+        return;
+    for (i = 0; i < frames; i++, p += 6) {
+        const int32_t ch0 = openui_stereo_read_s24(p);
+        const int32_t ch1 = openui_stereo_read_s24(p + 3);
+        int32_t spk_in, ear_in;
+
+        if (d->mono) {
+            const int32_t m = (ch0 + ch1) / 2;
+            spk_in = m;
+            ear_in = m;
+        } else {
+            spk_in = d->swap ? ch1 : ch0;
+            ear_in = d->swap ? ch0 : ch1;
+        }
+        int32_t spk = openui_stereo_spk24(d, spk_in);
+        int32_t ear = openui_stereo_ear24(d, ear_in);
+
+        if (d->delay > 0)
+            ear = openui_stereo_delay_run(d, ear);
+        else if (d->delay < 0)
+            spk = openui_stereo_delay_run(d, spk);
+        openui_stereo_write_s24(p, spk);
+        openui_stereo_write_s24(p + 3, ear);
+    }
+    openui_stereo_flush_tiny(d);
+}
+
+static inline void openui_stereo_filter_only_s24(struct openui_stereo_dsp *d, uint8_t *p, size_t frames)
+{
+    size_t i;
+
+    if (p == NULL)
+        return;
+    for (i = 0; i < frames; i++, p += 6)
+        openui_stereo_write_s24(p + 3, openui_stereo_ear24(d, openui_stereo_read_s24(p + 3)));
     openui_stereo_flush_tiny(d);
 }
 
