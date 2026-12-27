@@ -26,7 +26,7 @@
 #define OPENUI_STEREO_PI 3.14159265358979323846
 #define OPENUI_STEREO_RATE 48000
 #define OPENUI_STEREO_WAIT_MS 5000
-#define OPENUI_STEREO_HPF_HZ 500.0
+#define OPENUI_STEREO_HPF_HZ 30.0  /* sub-sonic DC blocker only; full-range earpiece */
 #define OPENUI_STEREO_TRIM_DEFAULT_DB 0
 #define OPENUI_STEREO_TRIM_MAX_DB 40
 #define OPENUI_STEREO_DELAY_MAX_MS 10
@@ -339,6 +339,7 @@ static inline void openui_stereo_dsp_init(struct openui_stereo_dsp *d, bool mono
         trim_db = OPENUI_STEREO_TRIM_MAX_DB;
     if (delay_ms < -OPENUI_STEREO_DELAY_MAX_MS || delay_ms > OPENUI_STEREO_DELAY_MAX_MS)
         delay_ms = 0;
+    /* Gentle 30 Hz sub-sonic DC blocker on earpiece (full musical range preserved). */
     openui_stereo_hpf_design(&d->hpf[0], OPENUI_STEREO_RATE, OPENUI_STEREO_HPF_HZ,
                              1.0 / (2.0 * cos(OPENUI_STEREO_PI / 8.0)));
     openui_stereo_hpf_design(&d->hpf[1], OPENUI_STEREO_RATE, OPENUI_STEREO_HPF_HZ,
@@ -481,7 +482,7 @@ static inline int16_t openui_stereo_spk(struct openui_stereo_dsp *d, int16_t x)
     return openui_stereo_softclip16(y);
 }
 
-/* The earpiece sample: high-pass, optional matching EQ + exciter, trim, soft-limited. */
+/* The earpiece sample: sub-sonic DC blocker, optional matching EQ + exciter, trim, soft-limited. */
 static inline int16_t openui_stereo_ear(struct openui_stereo_dsp *d, int16_t x)
 {
     double y = openui_stereo_hpf_run(d, (double)x);
