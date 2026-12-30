@@ -675,6 +675,13 @@ typedef bool (*adm_is_noirq_avail_t)(void *, int, int, int);
 typedef void (*adm_on_routing_change_t)(void *, audio_io_handle_t);
 typedef int (*adm_request_focus_v2_1_t)(void *, audio_io_handle_t, long);
 
+/* OpenUI: the RX mute of the current calls */
+enum {
+    OPENUI_CALL_MUTE_NONE = 0,    /* never muted */
+    OPENUI_CALL_MUTE_ON,
+    OPENUI_CALL_MUTE_CLEARED,     /* was muted before */
+};
+
 struct audio_device {
     struct audio_hw_device device;
 
@@ -797,6 +804,7 @@ struct audio_device {
     /* OpenUI: hostless PRI_MI2S_TX VI feedback for TFA9874 TFADSP protection. */
     struct pcm *openui_vi_pcm;
     int openui_vi_refcnt;
+    int openui_call_mute;         /* OPENUI_CALL_MUTE_*, see openui_call_speaker_check() */
     /* OpenUI: Elliptic ultrasound proximity engine (RX1/TX4 hostless). */
     bool openui_us_active;
     bool openui_us_cal_loaded;
@@ -839,7 +847,13 @@ bool is_offload_usecase(audio_usecase_t uc_id);
  * not, libacdbloader is not even loaded. See the speaker guard in audio_hw.c.
  */
 bool openui_acdb_requested(void);
-bool openui_speaker_cap_unsafe(void);
+
+/*
+ * OpenUI: mutes the RX device of the calls while they play on a speaker with
+ * no protection, and clears it otherwise. adev->lock held; negative when a
+ * mute that is needed could not be set.
+ */
+int openui_call_speaker_check(struct audio_device *adev);
 
 /*
  * OpenUI (h4-3c2): the part of the ACDB asked for in this boot,

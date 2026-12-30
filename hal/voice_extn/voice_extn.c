@@ -334,6 +334,9 @@ static int update_calls(struct audio_device *adev)
         } //end out switch loop
     } //end for loop
 
+    /* OpenUI: a session back from local hold has to be told its mute again. */
+    (void)openui_call_speaker_check(adev);
+
     return ret;
 }
 
@@ -650,6 +653,9 @@ int voice_extn_set_parameters(struct audio_device *adev,
             ret = -EINVAL;
             goto done;
         }
+        /* OpenUI: an unmute from outside does not count on an unprotected speaker. */
+        if (!mute)
+            (void)openui_call_speaker_check(adev);
     }
 
     err = str_parms_get_str(parms, AUDIO_PARAMETER_KEY_CALL_TYPE, str_value,

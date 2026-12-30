@@ -3137,6 +3137,9 @@ int select_devices(struct audio_device *adev, audio_usecase_t uc_id)
          }
     }
 
+    /* OpenUI: the devices and the VI feedback are known and the route is on. */
+    (void)openui_call_speaker_check(adev);
+
     if (usecase->type != PCM_CAPTURE && usecase == voip_usecase) {
         struct stream_out *voip_out = voip_usecase->stream.out;
         audio_extn_utils_send_app_type_gain(adev,
@@ -6223,26 +6226,6 @@ static int spk_guard_read_cap(int *val, int *err)
 }
 
 /*
- * OpenUI: calls and compress VoIP play inside the ADSP, where the guard
- * cannot attenuate them. Without the ACDB there is no TFADSP and no VI
- * feedback, so they are only allowed while the kernel cap is read at
- * SPK_GUARD_CAP_MAX or less.
- */
-bool openui_speaker_cap_unsafe(void)
-{
-    int val, err, state;
-
-    if (openui_acdb_requested())
-        return false;
-    state = spk_guard_read_cap(&val, &err);
-    if (state == SPK_GUARD_CAP_OK)
-        return false;
-    ALOGE("OpenUI: speaker unprotected: acdb(off) ampgain_cap(%d) state(%d) errno(%d)",
-          val, state, err);
-    return true;
-}
-
-/*
  * The figure in force for a cap in this state: what was asked for only
  * with the cap read within the limit (31, with or without the ACDB);
  * otherwise 60 dB with the ACDB asked
@@ -7867,6 +7850,88 @@ static void openui_tfa_vi_lost(struct audio_device *adev, bool start_failed)
               out->openui_guard_cap_val, SPK_GUARD_CAP_MAX, SPK_GUARD_ACDB_DEFAULT_DB,
               usecase->id, use_case_table[usecase->id]);
     }
+    (void)openui_call_speaker_check(adev);
+}
+
+/* A call that plays, at least in part, through the amplifier of the speaker. */
+static bool openui_call_on_speaker(const struct audio_device *adev,
+                                   const struct audio_usecase *usecase)
+{
+    const snd_device_t snd_device = usecase->out_snd_device;
+
+    return snd_device >= SND_DEVICE_OUT_BEGIN && snd_device < SND_DEVICE_OUT_END &&
+           adev->snd_dev_ref_cnt[snd_device] > 0 &&
+           platform_check_backends_match(SND_DEVICE_OUT_SPEAKER, snd_device);
+}
+
+/*
+ * True when nothing keeps the speaker safe: the kernel cap could not be read
+ * or is above SPK_GUARD_CAP_MAX, and the protection of the ADSP is not
+ * running (ACDB initialised with its full cut, and VI feedback started).
+ */
+static bool openui_speaker_unprotected(const struct audio_device *adev)
+{
+    int val, err;
+
+    (void)spk_guard_read_cap(&val, &err);
+    if (val >= 0 && val <= SPK_GUARD_CAP_MAX)
+        return false;
+    if (spk_guard_cap_limit() == SPK_GUARD_CAP_MAX_ACDB && adev->openui_vi_refcnt > 0)
+        return false;
+    ALOGE("OpenUI: speaker unprotected: acdb(%s/%s) vi_refcnt(%d) ampgain_cap(%d) errno(%d)",
+          openui_acdb_requested() ? "on" : "off", openui_acdb_cut_requested(),
+          adev->openui_vi_refcnt, val, err);
+    return true;
+}
+
+/*
+ * adev->lock held. Voice calls and compress VoIP play inside the ADSP, where
+ * the guard cannot attenuate them. A call is never refused for the speaker,
+ * since it may be an emergency call on the earpiece or on headphones: while
+ * it plays on an unprotected speaker, its RX device is muted instead.
+ *
+ * The kernel keeps the mute of a session that is not running but does not
+ * send it when the session starts or comes back from a device change or a
+ * local hold, so this is called after each of those, and it sends the state
+ * again whenever the current call has been muted. A call that never was sees
+ * no command. The control covers all the voice sessions, VoIP included.
+ *
+ * Negative when the speaker is unprotected and the mute could not be set.
+ */
+int openui_call_speaker_check(struct audio_device *adev)
+{
+    struct listnode *node;
+    struct audio_usecase *usecase;
+    bool in_call = false, mute = false;
+    int ret;
+
+    list_for_each(node, &adev->usecase_list) {
+        usecase = node_to_item(node, struct audio_usecase, list);
+        if (usecase->type != VOICE_CALL && usecase->type != VOIP_CALL)
+            continue;
+        in_call = true;
+        if (openui_call_on_speaker(adev, usecase))
+            mute = true;
+    }
+    if (mute)
+        mute = openui_speaker_unprotected(adev);
+    if (!mute && adev->openui_call_mute == OPENUI_CALL_MUTE_NONE)
+        return 0;
+
+    ret = platform_set_device_mute(adev->platform, mute, "rx");
+    if (mute) {
+        ALOGE("OpenUI: call on an unprotected speaker: RX %s", ret < 0 ? "NOT muted" : "muted");
+        adev->openui_call_mute = OPENUI_CALL_MUTE_ON;
+        return ret;
+    }
+    if (ret < 0) {
+        ALOGE("OpenUI: the RX mute of the call could not be cleared (%d)", ret);
+        return 0;
+    }
+    if (adev->openui_call_mute == OPENUI_CALL_MUTE_ON)
+        ALOGI("OpenUI: RX mute of the call cleared");
+    adev->openui_call_mute = in_call ? OPENUI_CALL_MUTE_CLEARED : OPENUI_CALL_MUTE_NONE;
+    return 0;
 }
 
 static void openui_tfa_vi_start(struct audio_device *adev, snd_device_t snd_device)

@@ -685,6 +685,7 @@ static int voip_stop_call(struct audio_device *adev)
 
         list_remove(&uc_info->list);
         free(uc_info);
+        (void)openui_call_speaker_check(adev);
         /* OpenUI: end of VoIP for the stereo mode wait */
         openui_stereo_call_ended(adev);
 
@@ -724,12 +725,6 @@ static int voip_start_call(struct audio_device *adev,
     unsigned int flags = PCM_OUT | PCM_MONOTONIC;
 
     ALOGD("%s: enter", __func__);
-
-    /* OpenUI: compress VoIP plays inside the ADSP, see openui_speaker_cap_unsafe(). */
-    if (openui_speaker_cap_unsafe()) {
-        ALOGE("OpenUI: compress VoIP refused: speaker unprotected without ACDB");
-        return -ENOSYS;
-    }
 
     uc_info = get_usecase_from_list(adev, USECASE_COMPRESS_VOIP_CALL);
     if (uc_info == NULL) {
@@ -804,6 +799,11 @@ static int voip_start_call(struct audio_device *adev,
 
         pcm_start(voip_data.pcm_tx);
         pcm_start(voip_data.pcm_rx);
+
+        /* OpenUI: the session runs now, and only now takes the mute. */
+        ret = openui_call_speaker_check(adev);
+        if (ret < 0)
+            goto error_start_voip;
 
         voice_set_sidetone(adev, uc_info->out_snd_device, true);
         compress_voip_set_volume(adev, adev->voice.volume);

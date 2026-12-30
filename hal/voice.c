@@ -205,6 +205,7 @@ int voice_stop_usecase(struct audio_device *adev, audio_usecase_t usecase_id)
 
     list_remove(&uc_info->list);
     free(uc_info);
+    (void)openui_call_speaker_check(adev);
     /* OpenUI: end of a call for the stereo mode wait */
     openui_stereo_call_ended(adev);
 
@@ -224,22 +225,6 @@ int voice_start_usecase(struct audio_device *adev, audio_usecase_t usecase_id)
     struct voice_session *session = NULL;
     struct pcm_config voice_config = pcm_config_voice_call;
     bool is_in_call = (AUDIO_MODE_IN_CALL == adev->mode);
-
-    /*
-     * OpenUI: a call stays inside the ADSP, where the speaker guard cannot
-     * attenuate it, and with the ACDB it would run the voice calibration at
-     * a level nobody has checked.
-     */
-    if (openui_acdb_requested()) {
-        ALOGE("OpenUI: voice call refused with ACDB: usecase(%s)",
-              use_case_table[usecase_id]);
-        return -ENOSYS;
-    }
-    if (openui_speaker_cap_unsafe()) {
-        ALOGE("OpenUI: voice call refused, speaker unprotected without ACDB: usecase(%s)",
-              use_case_table[usecase_id]);
-        return -ENOSYS;
-    }
 
     ALOGD("%s: enter usecase:%s", __func__, use_case_table[usecase_id]);
 
@@ -369,6 +354,11 @@ int voice_start_usecase(struct audio_device *adev, audio_usecase_t usecase_id)
         ALOGE("%s: %s", __func__, pcm_get_error(session->pcm_rx));
         goto error_start_voice;
     }
+
+    /* OpenUI: the session runs now, and only now takes the mute. */
+    ret = openui_call_speaker_check(adev);
+    if (ret < 0)
+        goto error_start_voice;
 
 #ifdef PLATFORM_AUTO
     ret = pcm_start(voice_loopback_tx);
@@ -719,18 +709,6 @@ int voice_set_volume(struct audio_device *adev, float volume)
 int voice_start_call(struct audio_device *adev)
 {
     int ret = 0;
-
-    /* OpenUI: refused before the call state changes, see voice_start_usecase(). */
-    if (openui_acdb_requested()) {
-        ALOGE("OpenUI: voice call refused with ACDB: usecase(%s)",
-              use_case_table[USECASE_VOICE_CALL]);
-        return -ENOSYS;
-    }
-    if (openui_speaker_cap_unsafe()) {
-        ALOGE("OpenUI: voice call refused, speaker unprotected without ACDB: usecase(%s)",
-              use_case_table[USECASE_VOICE_CALL]);
-        return -ENOSYS;
-    }
 
     adev->voice.in_call = true;
 
