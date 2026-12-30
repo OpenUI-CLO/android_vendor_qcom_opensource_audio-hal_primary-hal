@@ -1,0 +1,10 @@
+cc_test_host {
+    name: "openui_audio_hal_test",
+    srcs: ["openui_audio_test.c"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    gtest: false,
+}

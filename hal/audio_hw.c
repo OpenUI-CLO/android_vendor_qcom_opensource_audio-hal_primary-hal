@@ -81,6 +81,7 @@
 #include <audio_utils/format.h>
 #include "audio_hw.h"
 #include "audio_perf.h"
+#include "openui_spk_guard.h"
 #include "platform_api.h"
 #include <platform.h>
 #include "audio_extn.h"
@@ -6017,29 +6018,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 #define SPK_GUARD_ACDB_ID_HPH 10012
 #define SPK_GUARD_MAX_DB 60
 #define SPK_GUARD_FLOOR_DB 24 /* the least without the kernel cap read, ACDB off */
-#define SPK_GUARD_UNITY 32768
 #define SPK_GUARD_CAP_PATH "/sys/module/snd_soc_tfa98xx/parameters/ampgain_cap"
-/*
- * The highest kernel cap under which the figure asked for counts without the
- * protection of the ADSP. Measured on tucana: the gain follows
- * 20*log10(N/11) within 0.2 dB, so 31 is +9 dB over 11; with a full scale
- * sine there is no electrical clipping up to +12 dB (CLIPS 0, VDDP 4.6 V,
- * the rail is not reached before) and the speaker itself compresses 0.86 dB
- * at +9 dB. Music reaches about -9 dBFS RMS after the volume of Android; the
- * EQ of the stereo mode runs after the guard and changes that a little, but
- * never goes past full scale. Boost off (DCA 0) whatever the cap, without
- * the ACDB. Anything above 31 keeps the fail safe. The default of the module
- * is 11; the device sets its own in /vendor/lib/modules/modules.options.
- */
-#define SPK_GUARD_CAP_MAX 31
-/*
- * With ACDB full calibration and live PRI_MI2S_TX VI feedback active,
- * TFADSP protects the speaker (excursion + thermal limiting), allowing
- * ampgain_cap up to 255 (stock container gain + boost). Without ACDB,
- * without full cut, or if VI feedback fails to start (openui_vi_refcnt == 0),
- * any cap above SPK_GUARD_CAP_MAX (31) falls back to fail-safe attenuation.
- */
-#define SPK_GUARD_CAP_MAX_ACDB 255
 #define OPENUI_ACDB_PROP "ro.vendor.openui.audio_acdb_boot"
 
 /* What spk_guard_read_cap() found */
@@ -6162,14 +6141,6 @@ static const char *spk_guard_cut_str(char *buf, size_t len)
     return buf;
 }
 
-/* floor(32768 * 10^(-dB/20)), at most unity */
-static int32_t spk_guard_gain(int32_t db)
-{
-    int32_t q15 = (int32_t)((double)SPK_GUARD_UNITY * pow(10.0, -(double)db / 20.0));
-
-    return q15 > SPK_GUARD_UNITY ? SPK_GUARD_UNITY : q15;
-}
-
 /*
  * Reads the kernel cap on AMPGAIN. Only a plain decimal number of 1 to 3
  * digits, with or without its newline, counts; anything else is BAD.
@@ -6179,11 +6150,8 @@ static bool openui_tfa_vi_enabled(void);
 
 static int spk_guard_cap_limit(void)
 {
-    if (openui_acdb_requested() && openui_cut_state > 0 &&
-        strcmp(openui_acdb_cut_requested(), "full") == 0 &&
-        openui_tfa_vi_enabled())
-        return SPK_GUARD_CAP_MAX_ACDB;
-    return SPK_GUARD_CAP_MAX;
+    return spk_guard_cap_limit_for(openui_acdb_requested(), openui_cut_state,
+                                   openui_acdb_cut_requested(), openui_tfa_vi_enabled());
 }
 
 static int spk_guard_read_cap(int *val, int *err)
@@ -6248,25 +6216,6 @@ static const char *spk_guard_cap_str(char *buf, size_t len, int state, int val)
     else
         snprintf(buf, len, " ampgain_cap(unread)");
     return buf;
-}
-
-/*
- * A figure in dB as init copied it: one or two decimal digits and nothing
- * else, within lo..hi. Anything else is -1.
- */
-static int spk_guard_parse_db(const char *s, int lo, int hi)
-{
-    int v;
-
-    if (s == NULL || s[0] < '0' || s[0] > '9')
-        return -1;
-    v = s[0] - '0';
-    if (s[1] != '\0') {
-        if (s[1] < '0' || s[1] > '9' || s[2] != '\0')
-            return -1;
-        v = v * 10 + (s[1] - '0');
-    }
-    return (v < lo || v > hi) ? -1 : v;
 }
 
 /* The kind of device, for the figures of the boots with the ACDB. */
@@ -7866,9 +7815,7 @@ static bool openui_speaker_unprotected(const struct audio_device *adev)
     int val, err;
 
     (void)spk_guard_read_cap(&val, &err);
-    if (val >= 0 && val <= SPK_GUARD_CAP_MAX)
-        return false;
-    if (spk_guard_cap_limit() == SPK_GUARD_CAP_MAX_ACDB && adev->openui_vi_refcnt > 0)
+    if (!spk_guard_unprotected(val, spk_guard_cap_limit(), adev->openui_vi_refcnt))
         return false;
     ALOGE("OpenUI: speaker unprotected: acdb(%s/%s) vi_refcnt(%d) ampgain_cap(%d) errno(%d)",
           openui_acdb_requested() ? "on" : "off", openui_acdb_cut_requested(),
