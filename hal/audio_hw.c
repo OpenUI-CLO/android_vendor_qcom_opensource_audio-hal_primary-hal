@@ -7338,7 +7338,6 @@ static int openui_stereo_check(struct audio_device *adev, struct stream_out *out
         adev->openui_st_failed = false;
         return openui_stereo_decide(&in);
     }
-    in.acdb = openui_acdb_requested();
     in.config_ok = openui_stereo_config_loaded();
     in.failed = adev->openui_st_failed;
     in.mode_normal = adev->mode == AUDIO_MODE_NORMAL;
@@ -7346,8 +7345,6 @@ static int openui_stereo_check(struct audio_device *adev, struct stream_out *out
     in.voip = voice_extn_compress_voip_is_active(adev);
     in.capture = adev_get_active_input(adev) != NULL;
     in.ultrasound = adev->openui_us_active;
-    in.rotation = adev->openui_rotation;
-    in.screen_off = adev->screen_off;
     in.now_ns = openui_boottime_ns();
     in.call_end_ns = adev->openui_call_end_ns;
     if (out != NULL) {

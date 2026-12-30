@@ -37,15 +37,12 @@
 enum {
     OPENUI_STEREO_OK = 0,
     OPENUI_STEREO_PROP,      /* persist.vendor.openui.stereo_ear is not true */
-    OPENUI_STEREO_ACDB,      /* a boot with the ACDB */
     OPENUI_STEREO_CONFIG,    /* the platform info XML lacks the stereo devices */
     OPENUI_STEREO_FAILED,    /* a start or write on the combination failed */
     OPENUI_STEREO_MODE,     /* audio mode is not NORMAL */
     OPENUI_STEREO_CALL,      /* voice call or call screen */
     OPENUI_STEREO_VOIP,      /* a VoIP usecase */
     OPENUI_STEREO_CAPTURE,   /* an active capture */
-    OPENUI_STEREO_ROTATION,  /* rotation unknown, 0 or 180 */
-    OPENUI_STEREO_SCREEN,    /* screen off: the rotation is not followed */
     OPENUI_STEREO_WAIT,      /* less than OPENUI_STEREO_WAIT_MS after a call */
     OPENUI_STEREO_USECASE,   /* not a deep buffer / low latency PCM stream, or another kind of usecase is active */
     OPENUI_STEREO_FORMAT,    /* not 16 bit stereo PCM at 48 kHz */
@@ -61,15 +58,12 @@ static inline const char *openui_stereo_reason_str(int reason)
     switch (reason) {
     case OPENUI_STEREO_OK: return "ok";
     case OPENUI_STEREO_PROP: return "prop";
-    case OPENUI_STEREO_ACDB: return "acdb";
     case OPENUI_STEREO_CONFIG: return "config";
     case OPENUI_STEREO_FAILED: return "failed";
     case OPENUI_STEREO_MODE: return "mode";
     case OPENUI_STEREO_CALL: return "call";
     case OPENUI_STEREO_VOIP: return "voip";
     case OPENUI_STEREO_CAPTURE: return "capture";
-    case OPENUI_STEREO_ROTATION: return "rotation";
-    case OPENUI_STEREO_SCREEN: return "screen";
     case OPENUI_STEREO_WAIT: return "wait";
     case OPENUI_STEREO_USECASE: return "usecase";
     case OPENUI_STEREO_FORMAT: return "format";
@@ -83,15 +77,12 @@ static inline const char *openui_stereo_reason_str(int reason)
 
 struct openui_stereo_in {
     bool prop;
-    bool acdb;
     bool config_ok;         /* both stereo devices have a back end interface */
     bool failed;            /* the combination failed since the property was set */
     bool mode_normal;
     bool call;
     bool voip;
     bool capture;
-    int rotation;           /* -1 unknown, else 0/90/180/270 */
-    bool screen_off;
     int64_t now_ns;         /* CLOCK_BOOTTIME */
     int64_t call_end_ns;    /* CLOCK_BOOTTIME of the last call, VoIP or mode end */
     bool usecase_ok;
