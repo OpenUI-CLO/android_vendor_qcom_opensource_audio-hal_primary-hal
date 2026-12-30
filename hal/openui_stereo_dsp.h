@@ -30,6 +30,7 @@
 #define OPENUI_STEREO_TRIM_DEFAULT_DB 0
 #define OPENUI_STEREO_TRIM_MAX_DB 40
 #define OPENUI_STEREO_DELAY_MAX_MS 10
+#define OPENUI_STEREO_FADE (10 * OPENUI_STEREO_RATE / 1000) /* frames of a live toggle */
 #define OPENUI_STEREO_RING (OPENUI_STEREO_DELAY_MAX_MS * OPENUI_STEREO_RATE / 1000)
 
 /* Why stereo is off: the first condition that failed, in this order. */
@@ -210,6 +211,9 @@ struct openui_stereo_dsp {
     struct openui_stereo_biquad exc_hp[2]; /* Hi-Res harmonic exciter pre/post HPF (spk, ear) */
     bool eq_enabled;
     bool hires_upscale;     /* clean-room high-frequency harmonic restoration */
+    int eq_fade;            /* how much of the EQ is in, 0..OPENUI_STEREO_FADE */
+    int hires_fade;         /* the same for the exciter */
+    bool running;           /* has processed since the last reset: toggles fade */
     int32_t trim_q15;       /* earpiece gain, 32768 = 0 dB */
     int delay;              /* frames: > 0 the earpiece later, < 0 the speaker later */
     int ring_len;
@@ -328,6 +332,9 @@ static inline void openui_stereo_dsp_reset(struct openui_stereo_dsp *d)
         d->spk_eq[i].s1 = 0.0;
         d->spk_eq[i].s2 = 0.0;
     }
+    d->eq_fade = d->eq_enabled ? OPENUI_STEREO_FADE : 0;
+    d->hires_fade = d->hires_upscale ? OPENUI_STEREO_FADE : 0;
+    d->running = false;
     d->ring_pos = 0;
     memset(d->ring, 0, sizeof(d->ring));
 }
@@ -363,14 +370,59 @@ static inline void openui_stereo_dsp_init(struct openui_stereo_dsp *d, bool mono
     openui_stereo_dsp_reset(d);
 }
 
+/*
+ * Live toggles. A stage that is fully out starts from a clean state; the
+ * change fades in or out over OPENUI_STEREO_FADE frames, or is immediate
+ * when nothing has been processed yet.
+ */
 static inline void openui_stereo_set_eq(struct openui_stereo_dsp *d, bool enabled)
 {
+    int i;
+
+    if (enabled && d->eq_fade == 0) {
+        for (i = 0; i < 3; i++)
+            d->spk_eq[i].s1 = d->spk_eq[i].s2 = 0.0;
+        for (i = 0; i < 2; i++)
+            d->ear_eq[i].s1 = d->ear_eq[i].s2 = 0.0;
+    }
     d->eq_enabled = enabled;
+    if (!d->running)
+        d->eq_fade = enabled ? OPENUI_STEREO_FADE : 0;
 }
 
 static inline void openui_stereo_set_hires(struct openui_stereo_dsp *d, bool enabled)
 {
+    int i;
+
+    if (enabled && d->hires_fade == 0) {
+        for (i = 0; i < 2; i++)
+            d->exc_hp[i].s1 = d->exc_hp[i].s2 = 0.0;
+    }
     d->hires_upscale = enabled;
+    if (!d->running)
+        d->hires_fade = enabled ? OPENUI_STEREO_FADE : 0;
+}
+
+/* Once per frame, before its samples. */
+static inline void openui_stereo_fade_step(struct openui_stereo_dsp *d)
+{
+    if (d->eq_enabled && d->eq_fade < OPENUI_STEREO_FADE)
+        d->eq_fade++;
+    else if (!d->eq_enabled && d->eq_fade > 0)
+        d->eq_fade--;
+    if (d->hires_upscale && d->hires_fade < OPENUI_STEREO_FADE)
+        d->hires_fade++;
+    else if (!d->hires_upscale && d->hires_fade > 0)
+        d->hires_fade--;
+    d->running = true;
+}
+
+/* dry with wet faded in; exactly one of them at the ends */
+static inline double openui_stereo_fade_mix(double dry, double wet, int fade)
+{
+    if (fade >= OPENUI_STEREO_FADE)
+        return wet;
+    return dry + (wet - dry) * ((double)fade / OPENUI_STEREO_FADE);
 }
 
 /*
@@ -383,11 +435,6 @@ static inline double openui_stereo_exciter_run_scale(struct openui_stereo_biquad
     const double hi = openui_stereo_biquad_run(hp, y) / scale;
     const double harm = tanh(hi * 2.4) - hi;
     return y + harm * (scale * 0.14);
-}
-
-static inline double openui_stereo_exciter_run(struct openui_stereo_biquad *hp, double y)
-{
-    return openui_stereo_exciter_run_scale(hp, y, 32768.0);
 }
 
 static inline int16_t openui_stereo_sat16(double v)
@@ -466,36 +513,52 @@ static inline int32_t openui_stereo_softclip24(double v)
     return openui_stereo_sat24(v);
 }
 
-/* The speaker sample: optional 3-band flagship EQ + Hi-Res harmonic exciter + soft limiter. */
-static inline int16_t openui_stereo_spk(struct openui_stereo_dsp *d, int16_t x)
+/*
+ * The optional stages of one channel: -1.5 dB pre-trim, n EQ sections and the
+ * exciter, for samples whose full scale is scale. Not called with both out.
+ */
+static inline double openui_stereo_stages(struct openui_stereo_dsp *d,
+                                          struct openui_stereo_biquad *eq, int n,
+                                          struct openui_stereo_biquad *exc,
+                                          double x, double scale)
 {
-    if (!d->eq_enabled && !d->hires_upscale)
-        return x;
-    double y = (double)x * 0.841395; /* -1.5 dB pre-trim */
-    if (d->eq_enabled) {
-        y = openui_stereo_biquad_run(&d->spk_eq[0], y);
-        y = openui_stereo_biquad_run(&d->spk_eq[1], y);
-        y = openui_stereo_biquad_run(&d->spk_eq[2], y);
+    const int in = d->eq_fade > d->hires_fade ? d->eq_fade : d->hires_fade;
+    double y = openui_stereo_fade_mix(x, x * 0.841395, in);
+    int i;
+
+    if (d->eq_fade > 0) {
+        double w = y;
+
+        for (i = 0; i < n; i++)
+            w = openui_stereo_biquad_run(&eq[i], w);
+        y = openui_stereo_fade_mix(y, w, d->eq_fade);
     }
-    if (d->hires_upscale)
-        y = openui_stereo_exciter_run(&d->exc_hp[0], y);
-    return openui_stereo_softclip16(y);
+    if (d->hires_fade > 0)
+        y = openui_stereo_fade_mix(y, openui_stereo_exciter_run_scale(exc, y, scale),
+                                   d->hires_fade);
+    return y;
 }
 
-/* The earpiece sample: sub-sonic DC blocker, optional matching EQ + exciter, trim, soft-limited. */
+/* The speaker sample: optional 3-band EQ + harmonic exciter + soft limiter. */
+static inline int16_t openui_stereo_spk(struct openui_stereo_dsp *d, int16_t x)
+{
+    const int in = d->eq_fade > d->hires_fade ? d->eq_fade : d->hires_fade;
+    double y;
+
+    if (in == 0)
+        return x;
+    y = openui_stereo_stages(d, d->spk_eq, 3, &d->exc_hp[0], (double)x, 32768.0);
+    /* without the stages the sample is not limited either */
+    return openui_stereo_sat16(openui_stereo_fade_mix(y, (double)openui_stereo_softclip16(y), in));
+}
+
+/* The earpiece sample: high-pass, optional matching EQ + exciter, trim, soft-limited. */
 static inline int16_t openui_stereo_ear(struct openui_stereo_dsp *d, int16_t x)
 {
     double y = openui_stereo_hpf_run(d, (double)x);
 
-    if (d->eq_enabled || d->hires_upscale) {
-        y *= 0.841395; /* -1.5 dB pre-trim */
-        if (d->eq_enabled) {
-            y = openui_stereo_biquad_run(&d->ear_eq[0], y);
-            y = openui_stereo_biquad_run(&d->ear_eq[1], y);
-        }
-        if (d->hires_upscale)
-            y = openui_stereo_exciter_run(&d->exc_hp[1], y);
-    }
+    if (d->eq_fade > 0 || d->hires_fade > 0)
+        y = openui_stereo_stages(d, d->ear_eq, 2, &d->exc_hp[1], y, 32768.0);
     return openui_stereo_softclip16(y * (double)d->trim_q15 / 32768.0);
 }
 
@@ -536,6 +599,7 @@ static inline void openui_stereo_process(struct openui_stereo_dsp *d, int16_t *p
     for (i = 0; i < frames; i++, p += 2) {
         int16_t spk_in, ear_in;
 
+        openui_stereo_fade_step(d);
         if (d->mono) {
             /* -65536..65534 before the division, -32768..32767 after */
             const int16_t m = (int16_t)(((int32_t)p[0] + (int32_t)p[1]) / 2);
@@ -565,40 +629,31 @@ static inline void openui_stereo_filter_only(struct openui_stereo_dsp *d, int16_
 
     if (p == NULL)
         return;
-    for (i = 0; i < frames; i++, p += 2)
+    for (i = 0; i < frames; i++, p += 2) {
+        openui_stereo_fade_step(d);
         p[1] = openui_stereo_ear(d, p[1]);
+    }
     openui_stereo_flush_tiny(d);
 }
 
 /* 24-bit packed (S24_3LE) speaker + earpiece DSP in 64-bit double precision. */
 static inline int32_t openui_stereo_spk24(struct openui_stereo_dsp *d, int32_t x)
 {
-    if (!d->eq_enabled && !d->hires_upscale)
+    const int in = d->eq_fade > d->hires_fade ? d->eq_fade : d->hires_fade;
+    double y;
+
+    if (in == 0)
         return x;
-    double y = (double)x * 0.841395;
-    if (d->eq_enabled) {
-        y = openui_stereo_biquad_run(&d->spk_eq[0], y);
-        y = openui_stereo_biquad_run(&d->spk_eq[1], y);
-        y = openui_stereo_biquad_run(&d->spk_eq[2], y);
-    }
-    if (d->hires_upscale)
-        y = openui_stereo_exciter_run_scale(&d->exc_hp[0], y, 8388608.0);
-    return openui_stereo_softclip24(y);
+    y = openui_stereo_stages(d, d->spk_eq, 3, &d->exc_hp[0], (double)x, 8388608.0);
+    return openui_stereo_sat24(openui_stereo_fade_mix(y, (double)openui_stereo_softclip24(y), in));
 }
 
 static inline int32_t openui_stereo_ear24(struct openui_stereo_dsp *d, int32_t x)
 {
     double y = openui_stereo_hpf_run(d, (double)x);
 
-    if (d->eq_enabled || d->hires_upscale) {
-        y *= 0.841395;
-        if (d->eq_enabled) {
-            y = openui_stereo_biquad_run(&d->ear_eq[0], y);
-            y = openui_stereo_biquad_run(&d->ear_eq[1], y);
-        }
-        if (d->hires_upscale)
-            y = openui_stereo_exciter_run_scale(&d->exc_hp[1], y, 8388608.0);
-    }
+    if (d->eq_fade > 0 || d->hires_fade > 0)
+        y = openui_stereo_stages(d, d->ear_eq, 2, &d->exc_hp[1], y, 8388608.0);
     return openui_stereo_softclip24(y * (double)d->trim_q15 / 32768.0);
 }
 
@@ -613,6 +668,7 @@ static inline void openui_stereo_process_s24(struct openui_stereo_dsp *d, uint8_
         const int32_t ch1 = openui_stereo_read_s24(p + 3);
         int32_t spk_in, ear_in;
 
+        openui_stereo_fade_step(d);
         if (d->mono) {
             const int32_t m = (ch0 + ch1) / 2;
             spk_in = m;
@@ -640,8 +696,10 @@ static inline void openui_stereo_filter_only_s24(struct openui_stereo_dsp *d, ui
 
     if (p == NULL)
         return;
-    for (i = 0; i < frames; i++, p += 6)
+    for (i = 0; i < frames; i++, p += 6) {
+        openui_stereo_fade_step(d);
         openui_stereo_write_s24(p + 3, openui_stereo_ear24(d, openui_stereo_read_s24(p + 3)));
+    }
     openui_stereo_flush_tiny(d);
 }
 
