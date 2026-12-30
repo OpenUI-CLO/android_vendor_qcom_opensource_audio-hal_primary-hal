@@ -2900,14 +2900,14 @@ cleanup:
 }
 
 /*
- * OpenUI (h4-3c2): hand the part of the ACDB asked for in this boot to the
+ * OpenUI: hand the part of the ACDB asked for in this boot to the
  * kernel, before the loader is opened. The kernel (techpack/audio,
  * audio_calibration.c) drops the calibration types that the variant leaves
  * out at /dev/msm_audio_cal, before any driver or the ADSP sees them, and
  * keeps the first variant it is given (or "full", if the loader talks to
  * it first) until the phone reboots. True when the variant is in force;
  * then, and only then, the loader may be opened. A kernel without the
- * control is only accepted for "full", the whole ACDB of h4-3c: any other
+ * control is only accepted for "full", the whole ACDB: any other
  * variant without the kernel that applies it would end in the whole ACDB.
  */
 #define OPENUI_ACDB_CUT_CTL "OpenUI ACDB Cut"
@@ -2923,7 +2923,7 @@ static bool openui_acdb_cut_apply(struct mixer *mixer)
 
     if (ctl == NULL) {
         if (!strcmp(cut, "full")) {
-            ALOGW("%s: OpenUI: ACDB cut(full): the kernel has no \"%s\" control: whole ACDB, as in h4-3c",
+            ALOGW("%s: OpenUI: ACDB cut(full): the kernel has no \"%s\" control: whole ACDB",
                   __func__, OPENUI_ACDB_CUT_CTL);
             return true;
         }
@@ -3622,16 +3622,16 @@ void *platform_init(struct audio_device *adev)
 
     my_data->voice_feature_set = VOICE_FEATURE_SET_DEFAULT;
     /*
-     * OpenUI (h4-3c): the loader of MIUI and its .acdb files are in the
+     * OpenUI: the loader of MIUI and its .acdb files are in the
      * image, but they are only used when persist.vendor.openui.audio_acdb=1
      * at boot (init copies it to ro.vendor.openui.audio_acdb_boot).
-     * Without it the HAL is where h4-3b left it: no handle, no calibration,
+     * Without it there is no handle and no calibration,
      * the ADSP on its default topologies. With it, the speaker guard of
      * audio_hw.c attenuates more (the ADSP then processes after the guard).
      */
     bool openui_cut_ok = false;
     if (openui_acdb_requested()) {
-        /* h4-3c2: the variant first; without it in force, no loader at all. */
+        /* The variant first; without it in force, no loader at all. */
         openui_cut_ok = openui_acdb_cut_apply(adev->mixer);
         openui_acdb_cut_result(openui_cut_ok);
         if (openui_cut_ok) {
@@ -5631,7 +5631,7 @@ int platform_send_audio_calibration(void *platform, struct audio_usecase *usecas
         else
             acdb_dev_type = ACDB_DEV_TYPE_IN;
 
-        /* OpenUI (h4-3c): one line per calibration handed to the loader. */
+        /* OpenUI: one line per calibration handed to the loader. */
         if (my_data->acdb_send_audio_cal_v4 || my_data->acdb_send_audio_cal_v3 ||
             my_data->acdb_send_audio_cal)
             ALOGI("%s: OpenUI: ACDB calibration sent: snd_device(%d: %s) acdb_id(%d) app_type(%d) rate(%d) initialized(%d)",

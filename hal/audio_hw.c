@@ -5871,44 +5871,42 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 }
 
 /*
- * OpenUI speaker guard (h4-3b).
+ * OpenUI speaker guard.
  *
- * tucana plays through a TFA9874 that, for now, runs without the excursion
- * and temperature protection of the ADSP and has no volume control. Until
- * that protection exists (h4-3f) the HAL attenuates every PCM buffer it is
+ * tucana plays through a TFA9874 that has no volume control, and that only
+ * has the excursion and temperature protection of the ADSP with the ACDB
+ * loaded and VI feedback running. The HAL attenuates every PCM buffer it is
  * given by a fixed amount, here, before it reaches the driver. It does not
  * depend on the volume of Android, on the audio policy or on any effect:
  * those all act before out_write().
  *
  * persist.vendor.openui.spk_guard_db is the attenuation in dB asked for,
  * 0..60, read once when the device is opened. Missing or out of range means
- * 0 (h5a; 24 before), which only counts with the kernel cap read at 31 or
- * less (22 in h5b, 11 before): without it the floor of 24 dB below still
+ * 0, which only counts with the kernel cap read at 31 or less: without it the floor of 24 dB below still
  * applies. The gain is floor(32768 * 10^(-dB/20)) in Q15: 2067 for 24 dB, which
  * is -24.002 dB, so a full scale sample (32767) leaves as 2066, -24.006
  * dBFS. Rounding is always towards zero, never above the figure. 0 dB is
  * 32768, unity: the samples leave as they came.
  *
- * Kernel cap (h4-4v1). The TFA9874 driver caps AMPGAIN at its module
+ * Kernel cap. The TFA9874 driver caps AMPGAIN at its module
  * parameter ampgain_cap (/sys/module/snd_soc_tfa98xx/parameters/ampgain_cap,
  * 0444, 11 by default, 255 for no cap). Every time an output stream leaves
  * standby, out_write() reads it again, before the first buffer of that
  * start is scaled, and sets the gain of that stream from it
  * (spk_guard_refresh()):
  *  - read, a plain decimal number, and SPK_GUARD_CAP_MAX (31) or less: the
- *    figure asked for, down to 0 dB (v1a; the limit was 11 until v1c,
- *    22 in v1c and 31 from v1d).
- *    With the ACDB asked for the limit is SPK_GUARD_CAP_MAX_ACDB, 31 too
- *    (11 before): the level of each device then comes down from 60 dB
- *    through its own figure (below);
- *  - unreadable, not a plain number, or above the limit (255 included): fail
+ *    figure asked for, down to 0 dB. The limit is SPK_GUARD_CAP_MAX_ACDB
+ *    (255) with the ACDB initialised, its full cut in force and VI feedback
+ *    enabled; the level of each device is then its own figure (below), and
+ *    spk_guard_confirm() still wants VI feedback running above 31;
+ *  - unreadable, not a plain number, or above the limit: fail
  *    safe, 60 dB with the ACDB asked for (below), and never less than 24
  *    dB without it.
  * Only the figure asked for is read once. A cap that rises, or a module
  * that is gone, counts from the next start of each stream; a running
  * stream keeps the gain it started with. The start line, the dump of each
- * stream and the dump of the device end in " ampgain_cap(N)" (read, N <=
- * 31), " ampgain_cap(N,over)" (read, above 31) or " ampgain_cap(unread)",
+ * stream and the dump of the device end in " ampgain_cap(N)" (read,
+ * within the limit), " ampgain_cap(N,over)" (read, above it) or " ampgain_cap(unread)",
  * and the dumps then add " requested(N)". A stream that has not started
  * yet shows the last figure in force. A change of what is read is logged
  * once ("speaker guard: kernel cap ...").
@@ -5920,11 +5918,11 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *  - a buffer in a format that cannot be scaled is replaced by silence;
  *  - streams whose samples never pass through out_write() (compress offload
  *    and MMAP) and encoded formats are refused in adev_open_output_stream(),
- *    always, not only while the guard attenuates (h4-4v1).
- * Paths that stay inside the ADSP (voice call, FM, loopback) are not seen
- * here: they are closed in the mixer paths of the device.
+ *    always, not only while the guard attenuates.
+ * Paths that stay inside the ADSP are not seen here: for calls see
+ * openui_call_speaker_check().
  *
- * What is in force is said in four places, and the test scripts read any:
+ * What is in force is said in four places:
  *  - in the log when the device is opened. The device is opened once, early
  *    in the boot, and the main log buffer has rolled over by the time
  *    anybody looks: on its own this line is not evidence;
@@ -5935,7 +5933,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *  - in the dump of the device, which AudioFlinger only asks for with
  *    "dumpsys media.audio_flinger --hal" (or --all).
  *
- * With the calibration of the ADSP (h4-3c). persist.vendor.openui.audio_acdb=1
+ * With the calibration of the ADSP. persist.vendor.openui.audio_acdb=1
  * and a reboot make platform_init() load libacdbloader, and from then on the ADSP runs
  * whatever the .acdb files say on these samples AFTER this guard: the COPP
  * topology of each device and, on the speaker of tucana, an AFE topology
@@ -5961,7 +5959,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  *    Bluetooth...) is at 60 dB, whatever the properties say;
  *  - a device only gets its figure with the acdb id its level was checked
  *    with (10011, 7 and 10012); with another id, 60 dB;
- *  - without the kernel cap read at SPK_GUARD_CAP_MAX_ACDB or less, 60 dB
+ *  - without the kernel cap read within its limit, 60 dB
  *    on every device.
  * The device of a stream is not known until it has started. The first
  * buffer of each start is scaled, before the start, with the largest of
@@ -6003,7 +6001,7 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
  * property only counts after a reboot.
  */
 #define SPK_GUARD_PROP "persist.vendor.openui.spk_guard_db"
-#define SPK_GUARD_DEFAULT_DB 0 /* h5a: ACDB off, with the kernel cap read */
+#define SPK_GUARD_DEFAULT_DB 0 /* ACDB off, with the kernel cap read */
 /* With the ACDB asked for: the copies init makes of the three figures. */
 #define SPK_GUARD_ACDB_SPK_PROP "ro.vendor.openui.guard_acdb_spk_boot"
 #define SPK_GUARD_ACDB_EAR_PROP "ro.vendor.openui.guard_acdb_ear_boot"
@@ -6022,18 +6020,16 @@ int split_and_write_audio_haptic_data(struct stream_out *out,
 #define SPK_GUARD_UNITY 32768
 #define SPK_GUARD_CAP_PATH "/sys/module/snd_soc_tfa98xx/parameters/ampgain_cap"
 /*
- * The highest kernel cap under which the figure asked for counts (v1d,
- * h5c; 22 in v1c/h5b, 11 before). Measured on tucana (07/08-12-2026):
- * the gain follows 20*log10(N/11)
- * within 0.2 dB, so 31 is +9 dB over 11 (+3 dB over 22); with a full
- * scale sine there is no electrical clipping up to +12 dB (CLIPS 0, VDDP
- * 4.6 V, the rail is not reached before) and the speaker itself
- * compresses 0.86 dB at +9 dB. Music reaches about -9 dBFS RMS after the
- * volume of Android, the level that ran 15 min with the cap at 22, so only
- * the cap can raise it; 31 is chosen pending the music test of h5c at that
- * level. Boost off (DCA 0) whatever the cap, without the ACDB. Anything
- * above 31 keeps the fail safe. The kernel default stays 11; 31 comes
- * from /vendor/lib/modules/modules.options.
+ * The highest kernel cap under which the figure asked for counts without the
+ * protection of the ADSP. Measured on tucana: the gain follows
+ * 20*log10(N/11) within 0.2 dB, so 31 is +9 dB over 11; with a full scale
+ * sine there is no electrical clipping up to +12 dB (CLIPS 0, VDDP 4.6 V,
+ * the rail is not reached before) and the speaker itself compresses 0.86 dB
+ * at +9 dB. Music reaches about -9 dBFS RMS after the volume of Android; the
+ * EQ of the stereo mode runs after the guard and changes that a little, but
+ * never goes past full scale. Boost off (DCA 0) whatever the cap, without
+ * the ACDB. Anything above 31 keeps the fail safe. The default of the module
+ * is 11; the device sets its own in /vendor/lib/modules/modules.options.
  */
 #define SPK_GUARD_CAP_MAX 31
 /*
@@ -6118,10 +6114,10 @@ bool openui_acdb_requested(void)
 }
 
 /*
- * OpenUI (h4-3c2): which part of the ACDB the kernel lets through in this
+ * OpenUI: which part of the ACDB the kernel lets through in this
  * boot. persist.vendor.openui.audio_acdb_cut, copied once per boot by init
  * to ro.vendor.openui.audio_acdb_cut_boot (missing or empty: "full", the
- * whole ACDB of h4-3c). platform_init() hands it to the kernel (mixer
+ * whole ACDB). platform_init() hands it to the kernel (mixer
  * control "OpenUI ACDB Cut") before the loader is opened, and says here
  * whether it is in force; when it is not, the loader is not opened at all.
  * Only meaningful with the ACDB asked for.
@@ -6227,8 +6223,7 @@ static int spk_guard_read_cap(int *val, int *err)
 
 /*
  * The figure in force for a cap in this state: what was asked for only
- * with the cap read within the limit (31, with or without the ACDB);
- * otherwise 60 dB with the ACDB asked
+ * with the cap read within its limit; otherwise 60 dB with the ACDB asked
  * for, and what was asked for but never less than 24 dB without it.
  * With the ACDB asked for this is the figure before the device is known
  * (the largest of the three); spk_guard_confirm() gives the one of the
@@ -6567,7 +6562,7 @@ static void spk_guard_init(void)
  * spk_guard_init() time, early in adev_open(), the module is usually not
  * loaded yet and the cap reads as BAD ("unread"); without this, the device
  * dump and the streams opened before their first start would keep that
- * fail safe figure until something plays (h4-4v1b). Each stream still
+ * fail safe figure until something plays. Each stream still
  * reads the cap again when it leaves standby.
  */
 static void spk_guard_card_ready(void)
@@ -6687,9 +6682,8 @@ static bool spk_guard_scalable(audio_format_t format)
 /*
  * One line per stream that leaves standby: what spk_guard_apply() does to
  * the buffers of this stream from here on. At unity it says "samples at
- * unity gain" (only reachable with the cap read at 31 or less), never the
- * "not attenuated" of the guards before h4-4v1, which the test scripts
- * take for a broken guard. With the ACDB asked for the line goes on with
+ * unity gain" (only reachable with the cap read within its limit).
+ * With the ACDB asked for the line goes on with
  * the device the figure belongs to, and first_db is what the first buffer
  * of this start was scaled with (silenced: it was not enough).
  */
@@ -6911,7 +6905,7 @@ static void spk_guard_restart(struct audio_device *adev, struct stream_out *out)
 }
 
 /*
- * OpenUI (h4-3c2): starts that fail in a row. With the ADSP stuck (h4-3c,
+ * OpenUI: starts that fail in a row. With the ADSP stuck (seen with the
  * ACDB on) every start_output_stream() failed and AudioFlinger tried again
  * on its next write, about every 150 ms: 65 starts in 10 s, each one
  * powering the amplifier for a few ms. Every failure is said here; from the
@@ -6924,7 +6918,7 @@ static void spk_guard_restart(struct audio_device *adev, struct stream_out *out)
  * (A2DP or SCO not ready yet: -EAGAIN) never holds off the others, such as
  * a ringtone or an alarm on the speaker. The hold-off only applies with
  * the ACDB on (the only case where the ADSP got stuck); with the ACDB off
- * failures are only logged and every start is tried as in phase A.
+ * failures are only logged and every start is tried.
  * Under adev->lock. The guard does not change.
  */
 #define OPENUI_START_FAILS_BEFORE_HOLDOFF 3
@@ -6992,7 +6986,7 @@ static void spk_guard_apply(int32_t g, audio_format_t format, void *buffer, size
         return;
     /*
      * A format that cannot be scaled is silenced whatever the gain, also
-     * at unity: what decides it is the format, not the figure (h4-4v1).
+     * at unity: what decides it is the format, not the figure.
      */
     if (!spk_guard_scalable(format)) {
         memset(buffer, 0, bytes);
@@ -7261,13 +7255,14 @@ void openui_stereo_call_ended(struct audio_device *adev)
  * In landscape (90/270) frame[0] and frame[1] carry L/R according to rotation;
  * in portrait (0/180/unknown) both carry the mono mix. With the screen off,
  * the last known orientation is kept. The earpiece channel is always
- * high-passed at 500 Hz and trimmed (openui_stereo_dsp.h).
+ * high-passed and trimmed (openui_stereo_dsp.h).
  *
  *  - When: openui_stereo_check(), the only place that decides, for the
  *    device choice and for the look before each buffer alike.
- *  - Entering and leaving go through a restart of the stream (standby, then
- *    the next write starts it on the new device), at most one per second
- *    per stream. A running stream never enters the combination live.
+ *  - Entering and leaving: with the ACDB asked for and a figure of the guard
+ *    that covers both devices the stream moves live; otherwise it restarts
+ *    (standby, then the next write starts it on the new device). At most one
+ *    entry per second per stream.
  *  - persist.vendor.openui.stereo_ear is read at every check;
  *    stereo_ear_invert, stereo_ear_trim_db and stereo_ear_delay_ms at every
  *    stream start.
@@ -8522,7 +8517,7 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer,
      * write, format conversion, haptics, PCM over a compress device) sees
      * the samples at their original level. Same in-place write on the
      * caller's buffer as the "muted" case further down. A stream about to
-     * leave standby reads the kernel cap again first (h4-4v1): its first
+     * leave standby reads the kernel cap again first: its first
      * buffer already goes out with the gain of this start. With the ACDB
      * asked for, a stream whose device changed under it restarts first.
      */
@@ -10542,11 +10537,10 @@ int adev_open_output_stream(struct audio_hw_device *dev,
      * cap on AMPGAIN reaches them too, but nothing here would see or log
      * them, a stream opened while the guard is low would outlive a guard
      * that goes back up, and its routing can move to the speaker later.
-     * Until the speaker has its protection (h4-3f).
      */
     if ((flags & (AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD | AUDIO_OUTPUT_FLAG_MMAP_NOIRQ)) ||
         (config->format != AUDIO_FORMAT_DEFAULT && !audio_is_linear_pcm(config->format))) {
-        ALOGE("%s: refused by the speaker guard while the speaker has no protection (h4-3f): flags(%#x) format(%#x)",
+        ALOGE("%s: refused by the speaker guard, which cannot attenuate it: flags(%#x) format(%#x)",
               __func__, flags, config->format);
         return -EINVAL;
     }
@@ -13487,7 +13481,7 @@ static int adev_open(const hw_module_t *module, const char *name,
         ret = -EINVAL;
         goto adev_open_err;
     }
-    /* OpenUI speaker guard: the card is up now, read the kernel cap (h4-4v1b) */
+    /* OpenUI speaker guard: the card is up now, read the kernel cap */
     spk_guard_card_ready();
 
     adev->extspk = audio_extn_extspk_init(adev);

@@ -6,8 +6,8 @@
  *    inputs that audio_hw.c gathers under adev->lock;
  *  - the per-sample work on a 16 bit stereo buffer (openui_stereo_process()):
  *    L/R stereo split in landscape (90/270) or mono reinforcement in portrait
- *    (0/180/unknown), a 4th order Butterworth high-pass at 500 Hz on the
- *    earpiece channel, the earpiece trim, an optional delay of either channel
+ *    (0/180/unknown), a 4th order Butterworth high-pass
+ *    (OPENUI_STEREO_HPF_HZ) on the earpiece channel, the earpiece trim, an optional delay of either channel
  *    and saturation to 16 bits.
  * Frame layout on the combined device: frame[0] goes to the speaker (slot 0,
  * the only one the amplifier plays), frame[1] to the earpiece (RX1).
